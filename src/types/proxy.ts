@@ -1,0 +1,265 @@
+export type Scheme = 'http' | 'https';
+
+export interface AdminUser {
+  id: string;
+  name: string;
+  email: string;
+  enabled: boolean;
+  allowedIps: string[]; // Leere Liste = keine kontospezifische IP-Beschränkung
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface AdminSecurityConfig {
+  enforceIpAllowlist: boolean;
+  allowedCidrs: string[];
+  sessionTtlHours: number;
+  allowedOrigins: string[];
+}
+
+export interface CustomLocation {
+  id: string;
+  path: string;
+  forwardScheme: Scheme;
+  forwardHost: string;
+  forwardPort: number;
+  stripPrefix: boolean;
+  customHeaders: Record<string, string>;
+}
+
+export type BotProtectionMode = 'challenge' | 'strict';
+
+export interface BotProtectionConfig {
+  enabled: boolean;
+  difficulty: number; // Führende Hex-Nullen für SHA-256 PoW (3..6, Standard 4 wie Anubis)
+  mode: BotProtectionMode; // 'challenge' = PoW für alle; 'strict' = bekannte KI-Scraper sofort 403
+  cookieTtlHours: number; // Gültigkeit des signierten Pass-Cookies
+  bypassPaths: string[]; // Pfade ohne PoW (z. B. /.well-known/, /api/, /info/refs)
+  bypassCidrs: string[]; // Vertrauenswürdige IP/CIDR-Bereiche ohne PoW
+  blockedUserAgents: string[]; // Bekannte KI-Scraper / aggressive Crawler
+  allowedUserAgents: string[]; // Erlaubte Bots (z. B. Monitoring / Suchmaschinen)
+  allowLinkPreviews: boolean; // OpenGraph-Vorschauen (Discord, Telegram, Mastodon, Slack) zulassen
+}
+
+export type HostGeoIpMode = 'inherit' | 'disabled' | 'allowlist' | 'blocklist';
+
+export interface HostGeoIpOverride {
+  mode: HostGeoIpMode;
+  countries: string[];
+}
+
+export interface ProxyHost {
+  id: string;
+  domainNames: string[];
+  forwardScheme: Scheme;
+  forwardHost: string;
+  forwardPort: number;
+  enabled: boolean;
+  certificateId: string | null;
+  forceSsl: boolean;
+  http2Support: boolean;
+  hstsEnabled: boolean;
+  hstsSubdomains: boolean;
+  websocketSupport: boolean;
+  cacheAssets: boolean;
+  blockExploits: boolean;
+  accessListId: string | null;
+  crowdsecEnabled?: boolean;
+  geoIp?: HostGeoIpOverride;
+  botProtection?: BotProtectionConfig;
+  locations: CustomLocation[];
+  customHeaders: Record<string, string>;
+  createdAt: string;
+}
+
+export type GeoIpMode = 'blocklist' | 'allowlist';
+export type GeoIpProvider = 'maxmind_geolite2' | 'dbip_lite' | 'custom_mmdb';
+export type GeoIpUnknownAction = 'allow' | 'block';
+export type GeoIpBlockStatus = 403 | 451 | 429;
+
+export interface GeoIpConfig {
+  enabled: boolean;
+  provider: GeoIpProvider;
+  dbPath: string;
+  asnDbPath: string;
+  mode: GeoIpMode;
+  countries: string[];
+  blockedAsns: number[];
+  bypassCidrs: string[];
+  allowPrivateIps: boolean;
+  unknownCountryAction: GeoIpUnknownAction;
+  blockHttpStatus: GeoIpBlockStatus;
+  injectCountryHeader: boolean;
+  countryHeaderName: string;
+  autoUpdateContainer: boolean;
+}
+
+export type CrowdSecMode = 'stream' | 'live';
+export type CrowdSecDecisionType = 'ban' | 'captcha';
+export type CrowdSecCaptchaAction = 'pow_challenge' | 'ban';
+
+export interface CrowdSecDecision {
+  id: string;
+  scope: 'ip' | 'range';
+  value: string;
+  type: CrowdSecDecisionType;
+  origin: 'crowdsec' | 'CAPI' | 'cscli' | 'lists';
+  scenario: string;
+  duration: string;
+}
+
+export interface CrowdSecConfig {
+  enabled: boolean;
+  lapiUrl: string;
+  apiKeyEnv: string;
+  mode: CrowdSecMode;
+  updateFrequencySecs: number;
+  banHttpStatus: 403 | 429;
+  captchaAction: CrowdSecCaptchaAction;
+  failOpen: boolean;
+  appsecEnabled: boolean;
+  appsecUrl: string;
+  whitelistCidrs: string[];
+  decisions: CrowdSecDecision[];
+}
+
+export type RedirectCode = 301 | 302 | 307 | 308;
+
+export interface RedirectionHost {
+  id: string;
+  domainNames: string[];
+  forwardScheme: 'http' | 'https' | '$scheme';
+  forwardDomainName: string;
+  httpCode: RedirectCode;
+  preservePath: boolean;
+  certificateId: string | null;
+  forceSsl: boolean;
+  blockExploits: boolean;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface StreamRule {
+  id: string;
+  name: string;
+  incomingPort: number;
+  forwardingHost: string;
+  forwardingPort: number;
+  tcpForwarding: boolean;
+  udpForwarding: boolean;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export type CertificateProvider = 'letsencrypt' | 'custom';
+export type AcmeChallenge = 'http-01' | 'dns-01';
+
+export interface TlsCertificate {
+  id: string;
+  niceName: string;
+  provider: CertificateProvider;
+  domainNames: string[];
+  acmeEmail?: string;
+  acmeChallenge?: AcmeChallenge;
+  autoRenew: boolean;
+  issuedAt: string;
+  expiresAt: string;
+  fingerprint: string;
+  certPath: string;
+  keyPath: string;
+}
+
+export interface AccessClientRule {
+  id: string;
+  directive: 'allow' | 'deny';
+  address: string; // IPv4/IPv6 oder CIDR z. B. 10.0.0.0/8, all
+  comment?: string;
+}
+
+export interface BasicAuthUser {
+  id: string;
+  username: string;
+  passwordHash: string;
+  password?: string;
+  enabled: boolean;
+  allowedIps: string[]; // Optionale IP/CIDR-Einschränkung auf Benutzerebene
+}
+
+export type AccessAuthMode = 'none' | 'basic' | 'forward_auth' | 'oidc';
+
+export type SsoPreset = 'authelia' | 'authentik' | 'oauth2_proxy' | 'keycloak' | 'custom';
+
+export interface AccessSsoConfig {
+  preset: SsoPreset;
+  verifyUrl: string;
+  signInUrl: string;
+  copyHeaders: string[];
+  issuerUrl?: string;
+  clientId?: string;
+  clientSecretEnv?: string;
+  scopes?: string[];
+  callbackPath?: string;
+  allowedUsers: string[];
+  stripIncomingHeaders: boolean;
+}
+
+export interface AccessList {
+  id: string;
+  name: string;
+  authMode: AccessAuthMode;
+  satisfyAny: boolean;
+  passAuth: boolean;
+  clients: AccessClientRule[];
+  authUsers: BasicAuthUser[];
+  sso?: AccessSsoConfig;
+  createdAt: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  clientIp: string;
+  action: string;
+  resourceType:
+    | 'Proxy-Host'
+    | 'Weiterleitung'
+    | 'Stream'
+    | 'Zertifikat'
+    | 'Zugriffsliste'
+    | 'Benutzer'
+    | 'Sicherheit'
+    | 'CrowdSec'
+    | 'GeoIP'
+    | 'System';
+  target: string;
+}
+
+export interface ProxyState {
+  httpPort: number;
+  httpsPort: number;
+  adminPort: number;
+  adminSecurity: AdminSecurityConfig;
+  crowdsec: CrowdSecConfig;
+  geoIp: GeoIpConfig;
+  users: AdminUser[];
+  proxyHosts: ProxyHost[];
+  redirectionHosts: RedirectionHost[];
+  streams: StreamRule[];
+  certificates: TlsCertificate[];
+  accessLists: AccessList[];
+  auditLog: AuditEntry[];
+}
+
+export type NavSection =
+  | 'overview'
+  | 'hosts'
+  | 'redirections'
+  | 'streams'
+  | 'certificates'
+  | 'access'
+  | 'crowdsec'
+  | 'geoip'
+  | 'users'
+  | 'tester'
+  | 'rust-code';

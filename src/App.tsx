@@ -1,0 +1,527 @@
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Download, Menu, Moon, RotateCcw, Sun } from 'lucide-react';
+import { LoginView } from './components/LoginView';
+import { OverviewView } from './components/OverviewView';
+import { Sidebar } from './components/Sidebar';
+import type {
+  AccessList,
+  AdminSecurityConfig,
+  AdminUser,
+  CrowdSecConfig,
+  GeoIpConfig,
+  NavSection,
+  ProxyHost,
+  ProxyState,
+  RedirectionHost,
+  StreamRule,
+  TlsCertificate,
+} from './types/proxy';
+
+// On-Demand Code-Splitting: sekundäre Ansichten & 120KB Rust-Quellcode-Bundle erst bei Bedarf laden
+const ProxyHostsView = lazy(() =>
+  import('./components/ProxyHostsView').then((m) => ({ default: m.ProxyHostsView }))
+);
+const RedirectionsView = lazy(() =>
+  import('./components/RedirectionsView').then((m) => ({ default: m.RedirectionsView }))
+);
+const StreamsView = lazy(() =>
+  import('./components/StreamsView').then((m) => ({ default: m.StreamsView }))
+);
+const CertificatesView = lazy(() =>
+  import('./components/CertificatesView').then((m) => ({ default: m.CertificatesView }))
+);
+const AccessListsView = lazy(() =>
+  import('./components/AccessListsView').then((m) => ({ default: m.AccessListsView }))
+);
+const CrowdSecView = lazy(() =>
+  import('./components/CrowdSecView').then((m) => ({ default: m.CrowdSecView }))
+);
+const GeoIpView = lazy(() =>
+  import('./components/GeoIpView').then((m) => ({ default: m.GeoIpView }))
+);
+const UsersAccessControlView = lazy(() =>
+  import('./components/UsersAccessControlView').then((m) => ({ default: m.UsersAccessControlView }))
+);
+const RoutingTesterView = lazy(() =>
+  import('./components/RoutingTesterView').then((m) => ({ default: m.RoutingTesterView }))
+);
+const RustCodeExplorerView = lazy(() =>
+  import('./components/RustCodeExplorerView').then((m) => ({ default: m.RustCodeExplorerView }))
+);
+
+const THEME_KEY = 'ferroproxy_theme_v1';
+
+const SECTION_LABELS: Record<NavSection, string> = {
+  overview: 'Übersicht',
+  hosts: 'Proxy-Hosts',
+  redirections: 'Weiterleitungen',
+  streams: 'TCP/UDP-Streams',
+  certificates: 'SSL-Zertifikate',
+  access: 'Zugriffslisten',
+  crowdsec: 'CrowdSec Bouncer',
+  geoip: 'GeoIP-Blocker',
+  users: 'Admin-Konten & IP-Zugriff',
+  tester: 'Routing-Tester',
+  'rust-code': 'Rust-Quellcode & Export',
+};
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(THEME_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  // Auth token kept strictly in React memory (never persisted in localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<AdminUser | null>(null);
+  const [clientIp, setClientIp] = useState<string>('127.0.0.1');
+  const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(true);
+  const [enforceIpAllowlist, setEnforceIpAllowlist] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+
+  const [state, setState] = useState<ProxyState | null>(null);
+  const [activeSection, setActiveSection] = useState<NavSection>('overview');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [darkMode]);
+
+  const fetchAuthStatus = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/v1/auth/status');
+      if (res.ok) {
+        const data = (await res.json()) as {
+          needsBootstrap: boolean;
+          clientIp: string;
+          enforceIpAllowlist: boolean;
+        };
+        setNeedsBootstrap(data.needsBootstrap);
+        setClientIp(data.clientIp);
+        setEnforceIpAllowlist(data.enforceIpAllowlist);
+      }
+    } catch {
+      // Handled in UI
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchAuthStatus();
+  }, [fetchAuthStatus]);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3000);
+  };
+
+  const apiRequest = async (
+    url: string,
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    body?: unknown
+  ): Promise<{ ok: boolean; data?: ProxyState; error?: string }> => {
+    if (!authToken) {
+      return { ok: false, error: 'Nicht angemeldet.' };
+    }
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      if (res.status === 401) {
+        setAuthToken(null);
+        setCurrentUser(null);
+        setState(null);
+        void fetchAuthStatus();
+        return { ok: false, error: 'Sitzung abgelaufen. Bitte erneut anmelden.' };
+      }
+      const json = (await res.json().catch(() => ({}))) as ProxyState & { error?: string };
+      if (!res.ok) {
+        const errText = json.error || `Anfrage fehlgeschlagen (${res.status})`;
+        showToast(errText);
+        return { ok: false, error: errText };
+      }
+      setState(json);
+      if (currentUser) {
+        const refreshed = json.users?.find((u) => u.id === currentUser.id);
+        if (refreshed) setCurrentUser(refreshed);
+      }
+      return { ok: true, data: json };
+    } catch {
+      const errText = 'Server nicht erreichbar.';
+      showToast(errText);
+      return { ok: false, error: errText };
+    }
+  };
+
+  const handleAuthenticated = (payload: {
+    token: string;
+    user: AdminUser;
+    clientIp: string;
+    state: ProxyState;
+  }) => {
+    setAuthToken(payload.token);
+    setCurrentUser(payload.user);
+    setClientIp(payload.clientIp);
+    setState(payload.state);
+    setNeedsBootstrap(false);
+    setActiveSection('overview');
+    showToast(`Willkommen, ${payload.user.name}`);
+  };
+
+  const handleLogout = async () => {
+    if (authToken) {
+      await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => {});
+    }
+    setAuthToken(null);
+    setCurrentUser(null);
+    setState(null);
+    void fetchAuthStatus();
+  };
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+        Verbinde mit FerroProxy-Server…
+      </div>
+    );
+  }
+
+  if (!authToken || !currentUser || !state) {
+    return (
+      <LoginView
+        needsBootstrap={needsBootstrap}
+        clientIp={clientIp}
+        enforceIpAllowlist={enforceIpAllowlist}
+        darkMode={darkMode}
+        onToggleDark={() => setDarkMode((d) => !d)}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  // Handlers backed by authenticated Express API
+  const handleSaveHost = async (host: ProxyHost) => {
+    const res = await apiRequest('/api/v1/hosts', 'POST', host);
+    if (res.ok) showToast(`Proxy-Host „${host.domainNames[0]}“ gespeichert`);
+  };
+
+  const handleDeleteHost = async (id: string) => {
+    const res = await apiRequest(`/api/v1/hosts/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('Proxy-Host gelöscht');
+  };
+
+  const handleToggleHost = async (id: string) => {
+    await apiRequest(`/api/v1/hosts/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleSaveRedirection = async (item: RedirectionHost) => {
+    const res = await apiRequest('/api/v1/redirections', 'POST', item);
+    if (res.ok) showToast(`Weiterleitung „${item.domainNames[0]}“ gespeichert`);
+  };
+
+  const handleDeleteRedirection = async (id: string) => {
+    const res = await apiRequest(`/api/v1/redirections/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('Weiterleitung gelöscht');
+  };
+
+  const handleToggleRedirection = async (id: string) => {
+    await apiRequest(`/api/v1/redirections/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleSaveStream = async (item: StreamRule) => {
+    const res = await apiRequest('/api/v1/streams', 'POST', item);
+    if (res.ok) showToast(`Stream „${item.name}“ gespeichert`);
+  };
+
+  const handleDeleteStream = async (id: string) => {
+    const res = await apiRequest(`/api/v1/streams/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('Stream gelöscht');
+  };
+
+  const handleToggleStream = async (id: string) => {
+    await apiRequest(`/api/v1/streams/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleSaveCertificate = async (cert: TlsCertificate) => {
+    const res = await apiRequest('/api/v1/certificates', 'POST', cert);
+    if (res.ok) showToast(`Zertifikat „${cert.niceName}“ hinterlegt`);
+  };
+
+  const handleDeleteCertificate = async (id: string) => {
+    const res = await apiRequest(`/api/v1/certificates/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('Zertifikat gelöscht');
+  };
+
+  const handleRenewCertificate = async (id: string) => {
+    const res = await apiRequest(`/api/v1/certificates/${encodeURIComponent(id)}/renew`, 'POST');
+    if (res.ok) showToast('Zertifikat um 90 Tage verlängert');
+  };
+
+  const handleSaveAccessList = async (acl: AccessList) => {
+    const res = await apiRequest('/api/v1/access-lists', 'POST', acl);
+    if (res.ok) showToast(`Zugriffsliste „${acl.name}“ gespeichert`);
+  };
+
+  const handleDeleteAccessList = async (id: string) => {
+    const res = await apiRequest(`/api/v1/access-lists/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('Zugriffsliste gelöscht');
+  };
+
+  const handleSaveUser = async (user: AdminUser & { password?: string }): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/users', 'POST', user);
+    if (res.ok) {
+      showToast(`Admin-Konto „${user.email}“ gespeichert`);
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleDeleteUser = async (id: string): Promise<string | null> => {
+    const res = await apiRequest(`/api/v1/users/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) {
+      showToast('Admin-Konto gelöscht');
+      return null;
+    }
+    return res.error || 'Fehler beim Löschen.';
+  };
+
+  const handleSaveAdminSecurity = async (sec: AdminSecurityConfig): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/admin-security', 'PUT', sec);
+    if (res.ok) {
+      setEnforceIpAllowlist(sec.enforceIpAllowlist);
+      showToast('Admin-IP-Sicherheit gespeichert');
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleSaveCrowdSec = async (cfg: CrowdSecConfig): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/crowdsec', 'PUT', cfg);
+    if (res.ok) {
+      showToast(cfg.enabled ? 'CrowdSec Bouncer gespeichert' : 'CrowdSec Bouncer deaktiviert');
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleSaveGeoIp = async (cfg: GeoIpConfig): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/geoip', 'PUT', cfg);
+    if (res.ok) {
+      showToast(cfg.enabled ? 'GeoIP-Blocker gespeichert' : 'GeoIP-Blocker deaktiviert');
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleUpdatePorts = async (httpPort: number, httpsPort: number, adminPort: number) => {
+    await apiRequest('/api/v1/ports', 'PUT', { httpPort, httpsPort, adminPort });
+  };
+
+  const handleResetDefaults = async () => {
+    const res = await apiRequest('/api/v1/reset', 'POST');
+    if (res.ok) showToast('Beispielrouten wiederhergestellt');
+  };
+
+  const handleDownloadZip = async () => {
+    const [{ buildRustProjectFiles }, { buildZipBlob, triggerFileDownload }] = await Promise.all([
+      import('./rust/rustSources'),
+      import('./utils/zipBuilder'),
+    ]);
+    const files = buildRustProjectFiles(state);
+    const blob = buildZipBlob(
+      files.map((f) => ({
+        path: `ferroproxy/${f.path}`,
+        content: f.content,
+      }))
+    );
+    triggerFileDownload(blob, 'ferroproxy-rust.zip');
+    showToast('Rust Cargo-Projekt (ferroproxy-rust.zip) heruntergeladen');
+  };
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        state={state}
+        currentUser={currentUser}
+        clientIp={clientIp}
+        onLogout={() => void handleLogout()}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="h-16 sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800 px-4 sm:px-8 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Menü öffnen"
+              className="lg:hidden p-2 -ml-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm truncate">
+              <span className="text-slate-400 dark:text-slate-500 hidden sm:inline">
+                FerroProxy
+              </span>
+              <span
+                aria-hidden="true"
+                className="text-slate-300 dark:text-slate-700 hidden sm:inline"
+              >
+                /
+              </span>
+              <span className="font-display font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {SECTION_LABELS[activeSection]}
+              </span>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => void handleResetDefaults()}
+              title="Beispielrouten wiederherstellen"
+              aria-label="Beispielrouten wiederherstellen"
+              className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+            >
+              <RotateCcw className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => setDarkMode((d) => !d)}
+              title={darkMode ? 'Helles Design' : 'Dunkles Design'}
+              aria-label={darkMode ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
+              className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              onClick={() => void handleDownloadZip()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Rust-Projekt (.zip)
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-8 py-7">
+          <Suspense
+            fallback={
+              <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+                Ansicht wird geladen…
+              </div>
+            }
+          >
+            {activeSection === 'overview' && (
+              <OverviewView
+                state={state}
+                onNavigate={setActiveSection}
+                onDownloadZip={() => void handleDownloadZip()}
+                onUpdatePorts={(h, hs, a) => void handleUpdatePorts(h, hs, a)}
+              />
+            )}
+            {activeSection === 'hosts' && (
+              <ProxyHostsView
+                hosts={state.proxyHosts}
+                certificates={state.certificates}
+                accessLists={state.accessLists}
+                onSaveHost={(h) => void handleSaveHost(h)}
+                onDeleteHost={(id) => void handleDeleteHost(id)}
+                onToggleHost={(id) => void handleToggleHost(id)}
+              />
+            )}
+            {activeSection === 'redirections' && (
+              <RedirectionsView
+                redirections={state.redirectionHosts}
+                certificates={state.certificates}
+                onSave={(r) => void handleSaveRedirection(r)}
+                onDelete={(id) => void handleDeleteRedirection(id)}
+                onToggle={(id) => void handleToggleRedirection(id)}
+              />
+            )}
+            {activeSection === 'streams' && (
+              <StreamsView
+                streams={state.streams}
+                onSave={(s) => void handleSaveStream(s)}
+                onDelete={(id) => void handleDeleteStream(id)}
+                onToggle={(id) => void handleToggleStream(id)}
+              />
+            )}
+            {activeSection === 'certificates' && (
+              <CertificatesView
+                certificates={state.certificates}
+                hosts={state.proxyHosts}
+                onSave={(c) => void handleSaveCertificate(c)}
+                onDelete={(id) => void handleDeleteCertificate(id)}
+                onRenew={(id) => void handleRenewCertificate(id)}
+              />
+            )}
+            {activeSection === 'access' && (
+              <AccessListsView
+                accessLists={state.accessLists}
+                hosts={state.proxyHosts}
+                onSave={(a) => void handleSaveAccessList(a)}
+                onDelete={(id) => void handleDeleteAccessList(id)}
+              />
+            )}
+            {activeSection === 'crowdsec' && (
+              <CrowdSecView crowdsec={state.crowdsec} onSave={handleSaveCrowdSec} />
+            )}
+            {activeSection === 'geoip' && (
+              <GeoIpView geoIp={state.geoIp} onSave={handleSaveGeoIp} />
+            )}
+            {activeSection === 'users' && (
+              <UsersAccessControlView
+                users={state.users}
+                currentUser={currentUser}
+                adminSecurity={state.adminSecurity}
+                clientIp={clientIp}
+                onSaveUser={handleSaveUser}
+                onDeleteUser={handleDeleteUser}
+                onSaveAdminSecurity={handleSaveAdminSecurity}
+              />
+            )}
+            {activeSection === 'tester' && <RoutingTesterView state={state} />}
+            {activeSection === 'rust-code' && (
+              <RustCodeExplorerView
+                state={state}
+                onDownloadZip={() => void handleDownloadZip()}
+              />
+            )}
+          </Suspense>
+        </main>
+      </div>
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-900 rounded-lg shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

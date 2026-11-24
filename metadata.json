@@ -1,0 +1,6 @@
+{
+  "name": "FerroProxy",
+  "description": "Reverse Proxy Manager in Rust mit Web-Oberfläche für Proxy-Hosts, Weiterleitungen, TCP/UDP-Streams, SSL-Zertifikate, Zugriffslisten und vollständigem Cargo-Quellcode-Export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
