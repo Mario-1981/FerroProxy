@@ -36,6 +36,7 @@ export function generateFerroProxyToml(state: ProxyState): string {
     `allowed_cidrs = ${tomlStringArray(state.adminSecurity.allowedCidrs)}`,
     `session_ttl_hours = ${state.adminSecurity.sessionTtlHours}`,
     `allowed_origins = ${tomlStringArray(state.adminSecurity.allowedOrigins)}`,
+    `require_2fa = ${Boolean(state.adminSecurity.require2fa)}`,
     '',
     '[crowdsec]',
     `enabled = ${state.crowdsec.enabled}`,
@@ -67,8 +68,9 @@ export function generateFerroProxyToml(state: ProxyState): string {
     '',
   ];
 
-  // Admin-Konten (einfach 1..N Admins wie beim Nginx Proxy Manager)
+  // Admin-Konten (einfach 1..N Admins inkl. 2FA: TOTP via Env & USB-Sicherheitsschlüssel)
   for (const user of state.users) {
+    const safeEnvSuffix = user.id.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase();
     lines.push('[[admins]]');
     lines.push(`id = "${escapeToml(user.id)}"`);
     lines.push(`name = "${escapeToml(user.name)}"`);
@@ -76,6 +78,21 @@ export function generateFerroProxyToml(state: ProxyState): string {
     lines.push(`enabled = ${user.enabled}`);
     lines.push('password_hash = "$argon2id$v=19$m=19456,t=2,p=1$set_via_bootstrap_or_api"');
     lines.push(`allowed_ips = ${tomlStringArray(user.allowedIps)}`);
+    lines.push(`totp_enabled = ${Boolean(user.totpEnabled)}`);
+    if (user.totpEnabled) {
+      lines.push(`totp_secret_env = "FERROPROXY_TOTP_${safeEnvSuffix}"`);
+    }
+    for (const key of user.securityKeys || []) {
+      lines.push('');
+      lines.push('  [[admins.webauthn_keys]]');
+      lines.push(`  id = "${escapeToml(key.id)}"`);
+      lines.push(`  name = "${escapeToml(key.name)}"`);
+      lines.push(`  algorithm = "${key.algorithm}"`);
+      if (key.publicKeySpki) {
+        lines.push(`  public_key_spki = "${escapeToml(key.publicKeySpki)}"`);
+      }
+      lines.push(`  sign_count = ${key.signCount}`);
+    }
     lines.push('');
   }
 
@@ -257,9 +274,19 @@ export function generateDockerComposeYaml(state: ProxyState): string {
     )
   );
 
+  const totpEnvVars = state.users
+    .filter((u) => u.totpEnabled)
+    .map((u) => `FERROPROXY_TOTP_${u.id.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`);
+
   const envLines = [
     '      - RUST_LOG=ferroproxy=info,tower_http=info',
     '      - FERROPROXY_JWT_SECRET=${FERROPROXY_JWT_SECRET:?Bitte JWT-Secret setzen}',
+    '      # Notfall-Bypass über Linux-Konsole (nach 2FA-Wiederherstellung unbedingt wieder entfernen):',
+    '      # - FERROPROXY_DISABLE_2FA=true',
+    '      # - FERROPROXY_DISABLE_2FA_EMAIL=admin@meinedomain.de',
+    ...totpEnvVars.map(
+      (envName) => `      - ${envName}=\${${envName}:?Bitte Base32 TOTP-Secret für Admin setzen}`
+    ),
     ...(state.crowdsec.enabled && state.crowdsec.apiKeyEnv
       ? [
           `      - ${state.crowdsec.apiKeyEnv}=\${${state.crowdsec.apiKeyEnv}:?Bitte CrowdSec Bouncer-Key (cscli bouncers add) setzen}`,

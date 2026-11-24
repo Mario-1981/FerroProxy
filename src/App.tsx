@@ -60,7 +60,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   access: 'Zugriffslisten',
   crowdsec: 'CrowdSec Bouncer',
   geoip: 'GeoIP-Blocker',
-  users: 'Admin-Konten & IP-Zugriff',
+  users: 'Admin-Konten, 2FA & IP-Zugriff',
   tester: 'Routing-Tester',
   'rust-code': 'Rust-Quellcode & Export',
 };
@@ -80,6 +80,7 @@ export default function App() {
   const [clientIp, setClientIp] = useState<string>('127.0.0.1');
   const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(true);
   const [enforceIpAllowlist, setEnforceIpAllowlist] = useState<boolean>(false);
+  const [twoFaEmergencyDisabled, setTwoFaEmergencyDisabled] = useState<boolean>(false);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
 
   const [state, setState] = useState<ProxyState | null>(null);
@@ -175,15 +176,21 @@ export default function App() {
     token: string;
     user: AdminUser;
     clientIp: string;
+    twoFaEmergencyDisabled?: boolean;
     state: ProxyState;
   }) => {
     setAuthToken(payload.token);
     setCurrentUser(payload.user);
     setClientIp(payload.clientIp);
+    setTwoFaEmergencyDisabled(Boolean(payload.twoFaEmergencyDisabled));
     setState(payload.state);
     setNeedsBootstrap(false);
-    setActiveSection('overview');
-    showToast(`Willkommen, ${payload.user.name}`);
+    setActiveSection(payload.twoFaEmergencyDisabled ? 'users' : 'overview');
+    showToast(
+      payload.twoFaEmergencyDisabled
+        ? 'Angemeldet im 2FA-Notfallmodus (FERROPROXY_DISABLE_2FA aktiv)'
+        : `Willkommen, ${payload.user.name}`
+    );
   };
 
   const handleLogout = async () => {
@@ -195,6 +202,7 @@ export default function App() {
     }
     setAuthToken(null);
     setCurrentUser(null);
+    setTwoFaEmergencyDisabled(false);
     setState(null);
     void fetchAuthStatus();
   };
@@ -306,11 +314,35 @@ export default function App() {
     return res.error || 'Fehler beim Löschen.';
   };
 
+  const handleResetUser2fa = async (id: string): Promise<string | null> => {
+    const res = await apiRequest(`/api/v1/users/${encodeURIComponent(id)}/reset-2fa`, 'POST');
+    if (res.ok) {
+      showToast('2FA für das Admin-Konto zurückgesetzt');
+      return null;
+    }
+    return res.error || 'Fehler beim Zurücksetzen der 2FA.';
+  };
+
+  const handleSyncAuthState = (
+    nextState: ProxyState,
+    nextUser?: AdminUser,
+    message?: string
+  ) => {
+    setState(nextState);
+    if (nextUser) {
+      setCurrentUser(nextUser);
+    } else if (currentUser) {
+      const refreshed = nextState.users.find((u) => u.id === currentUser.id);
+      if (refreshed) setCurrentUser(refreshed);
+    }
+    if (message) showToast(message);
+  };
+
   const handleSaveAdminSecurity = async (sec: AdminSecurityConfig): Promise<string | null> => {
     const res = await apiRequest('/api/v1/admin-security', 'PUT', sec);
     if (res.ok) {
       setEnforceIpAllowlist(sec.enforceIpAllowlist);
-      showToast('Admin-IP-Sicherheit gespeichert');
+      showToast('Admin-Sicherheit gespeichert');
       return null;
     }
     return res.error || 'Fehler beim Speichern.';
@@ -497,9 +529,13 @@ export default function App() {
                 currentUser={currentUser}
                 adminSecurity={state.adminSecurity}
                 clientIp={clientIp}
+                authToken={authToken}
+                twoFaEmergencyDisabled={twoFaEmergencyDisabled}
                 onSaveUser={handleSaveUser}
                 onDeleteUser={handleDeleteUser}
+                onResetUser2fa={handleResetUser2fa}
                 onSaveAdminSecurity={handleSaveAdminSecurity}
+                onSyncAuthState={handleSyncAuthState}
               />
             )}
             {activeSection === 'tester' && <RoutingTesterView state={state} />}

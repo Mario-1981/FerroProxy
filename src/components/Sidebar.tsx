@@ -99,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         },
         {
           id: 'users',
-          label: 'Admin-Konten & IPs',
+          label: 'Admins, 2FA & IPs',
           icon: Users,
           count: state.users.length,
         },

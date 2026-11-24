@@ -4,10 +4,12 @@ import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import QRCode from 'qrcode';
 import { INITIAL_PROXY_STATE } from './src/data/initialState.ts';
 import type {
   AccessList,
   AdminSecurityConfig,
+  AdminSecurityKeyInfo,
   AdminUser,
   AuditEntry,
   CrowdSecConfig,
@@ -37,8 +39,27 @@ interface TokenPayload {
   sub: string;
   email: string;
   jti: string;
+  purpose: 'session' | '2fa_pending';
   iat: number;
   exp: number;
+}
+
+interface TotpRecord {
+  secretBase32: string;
+  lastUsedStep?: number;
+  backupCodeHashes: PasswordRecord[];
+}
+
+interface StoredWebAuthnKey extends AdminSecurityKeyInfo {
+  publicKeySpki: string;
+}
+
+interface WebAuthnChallengeRecord {
+  challenge: string;
+  userId: string;
+  purpose: 'register' | 'login';
+  rpId: string;
+  expiresAt: number;
 }
 
 interface AuthedRequest extends Request {
@@ -54,6 +75,10 @@ function cloneInitialState(): ProxyState {
 
 let state: ProxyState = cloneInitialState();
 const passwordStore = new Map<string, PasswordRecord>();
+const totpStore = new Map<string, TotpRecord>();
+const pendingTotpStore = new Map<string, { secretBase32: string; expiresAt: number }>();
+const webauthnStore = new Map<string, StoredWebAuthnKey[]>();
+const webauthnChallenges = new Map<string, WebAuthnChallengeRecord>();
 const revokedTokens = new Map<string, number>(); // jti -> exp (Unix-Sekunden), automatisch bereinigt
 const authRateLimiter = new Map<string, { count: number; resetAt: number }>();
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
@@ -143,15 +168,26 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(b64, 'base64').toString('utf8');
 }
 
-function signToken(user: AdminUser, ttlHours: number): string {
+function base64UrlToBuffer(input: string): Buffer {
+  const pad = input.length % 4 === 0 ? '' : '='.repeat(4 - (input.length % 4));
+  const b64 = input.replace(/-/g, '+').replace(/_/g, '/') + pad;
+  return Buffer.from(b64, 'base64');
+}
+
+function signToken(
+  user: AdminUser,
+  ttlSeconds: number,
+  purpose: 'session' | '2fa_pending' = 'session'
+): string {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payloadObj: TokenPayload = {
     sub: user.id,
     email: user.email,
     jti: crypto.randomUUID(),
+    purpose,
     iat: nowSec,
-    exp: nowSec + Math.max(1, ttlHours) * 3600,
+    exp: nowSec + Math.max(60, ttlSeconds),
   };
   const payload = base64UrlEncode(JSON.stringify(payloadObj));
   const signature = crypto
@@ -161,7 +197,18 @@ function signToken(user: AdminUser, ttlHours: number): string {
   return `${header}.${payload}.${base64UrlEncode(signature)}`;
 }
 
-function verifyToken(token: string): TokenPayload | null {
+function signSessionToken(user: AdminUser, ttlHours: number): string {
+  return signToken(user, Math.max(1, ttlHours) * 3600, 'session');
+}
+
+function signPending2faToken(user: AdminUser): string {
+  return signToken(user, 300, '2fa_pending');
+}
+
+function verifyToken(
+  token: string,
+  expectedPurpose: 'session' | '2fa_pending' = 'session'
+): TokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [header, payload, sig] = parts;
@@ -176,7 +223,13 @@ function verifyToken(token: string): TokenPayload | null {
     }
     const parsed = JSON.parse(base64UrlDecode(payload)) as TokenPayload;
     const nowSec = Math.floor(Date.now() / 1000);
-    if (!parsed.sub || !parsed.jti || !parsed.exp || parsed.exp < nowSec) {
+    if (
+      !parsed.sub ||
+      !parsed.jti ||
+      !parsed.exp ||
+      parsed.exp < nowSec ||
+      parsed.purpose !== expectedPurpose
+    ) {
       return null;
     }
     if (revokedTokens.has(parsed.jti)) return null;
@@ -184,6 +237,418 @@ function verifyToken(token: string): TokenPayload | null {
   } catch {
     return null;
   }
+}
+
+// =============================================================================
+// 2FA: RFC 6238 TOTP (Authenticator-App) & Backup-Codes (nativ mit node:crypto)
+// =============================================================================
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const BACKUP_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+function base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return output;
+}
+
+function base32Decode(str: string): Buffer {
+  const clean = str.toUpperCase().replace(/[\s=-]+/g, '');
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) throw new Error('Ungültiges Base32-Zeichen');
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function generateTotpSecret(): string {
+  return base32Encode(crypto.randomBytes(20)); // 160-Bit RFC 6238 Secret
+}
+
+function computeTotpAtStep(secretBuf: Buffer, step: number): string {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const hmac = crypto.createHmac('sha1', secretBuf).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binCode =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(binCode % 1_000_000).padStart(6, '0');
+}
+
+function verifyTotpCode(
+  secretBase32: string,
+  rawCode: string,
+  lastUsedStep?: number
+): { valid: boolean; step: number } {
+  const code = rawCode.replace(/[\s-]+/g, '');
+  if (!/^\d{6}$/.test(code)) return { valid: false, step: 0 };
+  let secretBuf: Buffer;
+  try {
+    secretBuf = base32Decode(secretBase32);
+  } catch {
+    return { valid: false, step: 0 };
+  }
+  const currentStep = Math.floor(Date.now() / 1000 / 30);
+  for (const delta of [-1, 0, 1]) {
+    const step = currentStep + delta;
+    if (lastUsedStep !== undefined && step <= lastUsedStep) continue;
+    const expected = computeTotpAtStep(secretBuf, step);
+    if (timingSafeStringEqual(code, expected)) {
+      return { valid: true, step };
+    }
+  }
+  return { valid: false, step: 0 };
+}
+
+function buildOtpAuthUri(email: string, secretBase32: string): string {
+  const label = encodeURIComponent(`FerroProxy:${email}`);
+  return `otpauth://totp/${label}?secret=${secretBase32}&issuer=FerroProxy&algorithm=SHA1&digits=6&period=30`;
+}
+
+function generateBackupCodes(count = 8): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const raw = crypto.randomBytes(8);
+    let chars = '';
+    for (let j = 0; j < 8; j += 1) {
+      chars += BACKUP_ALPHABET[raw[j] % BACKUP_ALPHABET.length];
+    }
+    codes.push(`${chars.slice(0, 4)}-${chars.slice(4)}`);
+  }
+  return codes;
+}
+
+function normalizeBackupCode(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+// =============================================================================
+// 2FA: Native FIDO2 / WebAuthn (USB-Sicherheitsschlüssel) ohne schwere Libs
+// =============================================================================
+function extractRpId(req: Request): string {
+  const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const rawHost = (forwardedHost || req.headers.host || 'localhost').trim().toLowerCase();
+  if (rawHost.startsWith('[')) {
+    const end = rawHost.indexOf(']');
+    return end > 1 ? rawHost.slice(1, end) : 'localhost';
+  }
+  const colonIdx = rawHost.indexOf(':');
+  const host = colonIdx >= 0 ? rawHost.slice(0, colonIdx) : rawHost;
+  return host || 'localhost';
+}
+
+function verifyOriginMatchesRpId(origin: string, rpId: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    const isLocalHttp =
+      parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isLocalHttp) return false;
+    return host === rpId || host.endsWith(`.${rpId}`);
+  } catch {
+    return false;
+  }
+}
+
+function pruneExpiredChallenges(): void {
+  const now = Date.now();
+  for (const [k, v] of webauthnChallenges) {
+    if (v.expiresAt <= now) webauthnChallenges.delete(k);
+  }
+  for (const [k, v] of pendingTotpStore) {
+    if (v.expiresAt <= now) pendingTotpStore.delete(k);
+  }
+}
+
+// Minimaler CBOR-Decoder (nur für WebAuthn attestationObject / COSE-Key Fallback)
+function decodeCborValue(buf: Buffer, offset: number): { value: unknown; nextOffset: number } {
+  if (offset >= buf.length) throw new Error('CBOR unerwartetes Ende');
+  const first = buf[offset];
+  const major = first >> 5;
+  const ai = first & 0x1f;
+  let pos = offset + 1;
+
+  const readUint = (info: number): number => {
+    if (info < 24) return info;
+    if (info === 24) {
+      const v = buf.readUInt8(pos);
+      pos += 1;
+      return v;
+    }
+    if (info === 25) {
+      const v = buf.readUInt16BE(pos);
+      pos += 2;
+      return v;
+    }
+    if (info === 26) {
+      const v = buf.readUInt32BE(pos);
+      pos += 4;
+      return v;
+    }
+    throw new Error('Nicht unterstützte CBOR-Länge');
+  };
+
+  if (major === 0) return { value: readUint(ai), nextOffset: pos };
+  if (major === 1) return { value: -1 - readUint(ai), nextOffset: pos };
+  if (major === 2) {
+    const len = readUint(ai);
+    const slice = buf.subarray(pos, pos + len);
+    return { value: Buffer.from(slice), nextOffset: pos + len };
+  }
+  if (major === 3) {
+    const len = readUint(ai);
+    const str = buf.subarray(pos, pos + len).toString('utf8');
+    return { value: str, nextOffset: pos + len };
+  }
+  if (major === 4) {
+    const len = readUint(ai);
+    const arr: unknown[] = [];
+    for (let i = 0; i < len; i += 1) {
+      const item = decodeCborValue(buf, pos);
+      arr.push(item.value);
+      pos = item.nextOffset;
+    }
+    return { value: arr, nextOffset: pos };
+  }
+  if (major === 5) {
+    const len = readUint(ai);
+    const map = new Map<unknown, unknown>();
+    for (let i = 0; i < len; i += 1) {
+      const key = decodeCborValue(buf, pos);
+      const val = decodeCborValue(buf, key.nextOffset);
+      map.set(key.value, val.value);
+      pos = val.nextOffset;
+    }
+    return { value: map, nextOffset: pos };
+  }
+  if (major === 7) {
+    if (ai === 20) return { value: false, nextOffset: pos };
+    if (ai === 21) return { value: true, nextOffset: pos };
+    if (ai === 22 || ai === 23) return { value: null, nextOffset: pos };
+  }
+  throw new Error('Nicht unterstützter CBOR-Typ');
+}
+
+function coseMapToSpkiDer(cose: Map<unknown, unknown>): {
+  spkiDer: Buffer;
+  algorithm: 'ES256' | 'RS256';
+} {
+  const kty = cose.get(1);
+  const alg = cose.get(3);
+  if (kty === 2 && alg === -7) {
+    // EC2 P-256 (ES256)
+    const x = cose.get(-2);
+    const y = cose.get(-3);
+    if (!Buffer.isBuffer(x) || !Buffer.isBuffer(y) || x.length !== 32 || y.length !== 32) {
+      throw new Error('Ungültige P-256 COSE-Koordinaten');
+    }
+    // Fester DER-Header für SubjectPublicKeyInfo (id-ecPublicKey, prime256v1) + 0x04 || X || Y
+    const spkiPrefix = Buffer.from(
+      '3059301306072a8648ce3d020106082a8648ce3d03010703420004',
+      'hex'
+    );
+    return { spkiDer: Buffer.concat([spkiPrefix, x, y]), algorithm: 'ES256' };
+  }
+  if (kty === 3 && alg === -257) {
+    // RSA (RS256) via JWK -> native Node.js KeyObject
+    const n = cose.get(-1);
+    const e = cose.get(-2);
+    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e)) {
+      throw new Error('Ungültiger RSA COSE-Schlüssel');
+    }
+    const keyObj = crypto.createPublicKey({
+      key: {
+        kty: 'RSA',
+        n: base64UrlEncode(n),
+        e: base64UrlEncode(e),
+      },
+      format: 'jwk',
+    });
+    return {
+      spkiDer: keyObj.export({ format: 'der', type: 'spki' }) as Buffer,
+      algorithm: 'RS256',
+    };
+  }
+  throw new Error('Nur ES256 (P-256) und RS256 FIDO2-Sicherheitsschlüssel werden unterstützt.');
+}
+
+function detectSpkiAlgorithm(spkiDer: Buffer): 'ES256' | 'RS256' {
+  const keyObj = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  if (keyObj.asymmetricKeyType === 'ec') return 'ES256';
+  if (keyObj.asymmetricKeyType === 'rsa') return 'RS256';
+  throw new Error('Nicht unterstützter öffentlicher Schlüsseltyp (ES256 oder RS256 erforderlich).');
+}
+
+function verifyWebAuthnRegistration(params: {
+  clientDataJSON: string;
+  attestationObject: string;
+  authenticatorData?: string;
+  publicKeySpki?: string;
+  rawId: string;
+  expectedChallenge: string;
+  expectedRpId: string;
+}): { credentialId: string; publicKeySpki: string; algorithm: 'ES256' | 'RS256'; signCount: number } {
+  const clientDataRaw = base64UrlToBuffer(params.clientDataJSON);
+  const clientData = JSON.parse(clientDataRaw.toString('utf8')) as {
+    type?: string;
+    challenge?: string;
+    origin?: string;
+  };
+  if (clientData.type !== 'webauthn.create') {
+    throw new Error('Ungültiger WebAuthn-Registrierungstyp.');
+  }
+  if (!clientData.challenge || !timingSafeStringEqual(clientData.challenge, params.expectedChallenge)) {
+    throw new Error('WebAuthn-Challenge stimmt nicht überein oder ist abgelaufen.');
+  }
+  if (!clientData.origin || !verifyOriginMatchesRpId(clientData.origin, params.expectedRpId)) {
+    throw new Error('WebAuthn-Origin stimmt nicht mit der Server-Domain überein.');
+  }
+
+  let authDataBuf: Buffer | null = params.authenticatorData
+    ? base64UrlToBuffer(params.authenticatorData)
+    : null;
+  if (!authDataBuf && params.attestationObject) {
+    const attBuf = base64UrlToBuffer(params.attestationObject);
+    const decoded = decodeCborValue(attBuf, 0).value;
+    if (decoded instanceof Map && Buffer.isBuffer(decoded.get('authData'))) {
+      authDataBuf = decoded.get('authData') as Buffer;
+    }
+  }
+  if (!authDataBuf || authDataBuf.length < 37) {
+    throw new Error('Ungültige Authenticator-Daten vom Sicherheitsschlüssel.');
+  }
+
+  const expectedRpHash = crypto.createHash('sha256').update(params.expectedRpId).digest();
+  if (!crypto.timingSafeEqual(authDataBuf.subarray(0, 32), expectedRpHash)) {
+    throw new Error('RP-ID-Hash des Sicherheitsschlüssels stimmt nicht überein.');
+  }
+
+  const flags = authDataBuf[32];
+  if ((flags & 0x01) === 0) {
+    throw new Error('Benutzerpräsenz (Berührung des USB-Schlüssels) wurde nicht bestätigt.');
+  }
+  const signCount = authDataBuf.readUInt32BE(33);
+
+  let spkiDer: Buffer | null = null;
+  let algorithm: 'ES256' | 'RS256' = 'ES256';
+  let extractedCredId = params.rawId;
+
+  if ((flags & 0x40) !== 0 && authDataBuf.length > 55) {
+    const credIdLen = authDataBuf.readUInt16BE(53);
+    const credIdStart = 55;
+    const credIdEnd = credIdStart + credIdLen;
+    if (credIdEnd <= authDataBuf.length) {
+      extractedCredId = base64UrlEncode(authDataBuf.subarray(credIdStart, credIdEnd));
+      if (!params.publicKeySpki && credIdEnd < authDataBuf.length) {
+        const coseDecoded = decodeCborValue(authDataBuf, credIdEnd).value;
+        if (coseDecoded instanceof Map) {
+          const converted = coseMapToSpkiDer(coseDecoded);
+          spkiDer = converted.spkiDer;
+          algorithm = converted.algorithm;
+        }
+      }
+    }
+  }
+
+  if (params.publicKeySpki) {
+    spkiDer = base64UrlToBuffer(params.publicKeySpki);
+    algorithm = detectSpkiAlgorithm(spkiDer);
+  }
+
+  if (!spkiDer) {
+    throw new Error('Öffentlicher Schlüssel konnte nicht aus dem Sicherheitsschlüssel extrahiert werden.');
+  }
+
+  return {
+    credentialId: extractedCredId,
+    publicKeySpki: base64UrlEncode(spkiDer),
+    algorithm,
+    signCount,
+  };
+}
+
+function verifyWebAuthnAssertion(params: {
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+  key: StoredWebAuthnKey;
+  expectedChallenge: string;
+  expectedRpId: string;
+}): { newSignCount: number } {
+  const clientDataRaw = base64UrlToBuffer(params.clientDataJSON);
+  const clientData = JSON.parse(clientDataRaw.toString('utf8')) as {
+    type?: string;
+    challenge?: string;
+    origin?: string;
+  };
+  if (clientData.type !== 'webauthn.get') {
+    throw new Error('Ungültiger WebAuthn-Assertion-Typ.');
+  }
+  if (!clientData.challenge || !timingSafeStringEqual(clientData.challenge, params.expectedChallenge)) {
+    throw new Error('WebAuthn-Challenge ungültig oder abgelaufen.');
+  }
+  if (!clientData.origin || !verifyOriginMatchesRpId(clientData.origin, params.expectedRpId)) {
+    throw new Error('WebAuthn-Origin ungültig.');
+  }
+
+  const authDataBuf = base64UrlToBuffer(params.authenticatorData);
+  if (authDataBuf.length < 37) {
+    throw new Error('Ungültige Authenticator-Daten.');
+  }
+  const expectedRpHash = crypto.createHash('sha256').update(params.expectedRpId).digest();
+  if (!crypto.timingSafeEqual(authDataBuf.subarray(0, 32), expectedRpHash)) {
+    throw new Error('RP-ID-Hash stimmt nicht überein.');
+  }
+  const flags = authDataBuf[32];
+  if ((flags & 0x01) === 0) {
+    throw new Error('Benutzerpräsenz (Berührung des Sicherheitsschlüssels) nicht bestätigt.');
+  }
+
+  const newSignCount = authDataBuf.readUInt32BE(33);
+  if ((params.key.signCount > 0 || newSignCount > 0) && newSignCount <= params.key.signCount) {
+    throw new Error('Verdächtiger Signaturzähler (möglicher geklonter Sicherheitsschlüssel).');
+  }
+
+  const clientDataHash = crypto.createHash('sha256').update(clientDataRaw).digest();
+  const signedPayload = Buffer.concat([authDataBuf, clientDataHash]);
+  const signatureBuf = base64UrlToBuffer(params.signature);
+  const publicKey = crypto.createPublicKey({
+    key: base64UrlToBuffer(params.key.publicKeySpki),
+    format: 'der',
+    type: 'spki',
+  });
+
+  const valid = crypto.verify('sha256', signedPayload, publicKey, signatureBuf);
+  if (!valid) {
+    throw new Error('Kryptografische Signatur des USB-Sicherheitsschlüssels ist ungültig.');
+  }
+
+  return { newSignCount };
 }
 
 function normalizeClientIp(req: Request): string {
@@ -235,14 +700,52 @@ function ipAllowedByList(ip: string, cidrs: string[], failOpenWhenEmpty = true):
   return cidrs.some((cidr) => ipMatchesCidr(ip, cidr));
 }
 
+function getUser2faMeta(userId: string): {
+  totpEnabled: boolean;
+  backupCodesRemaining: number;
+  securityKeys: AdminSecurityKeyInfo[];
+} {
+  const totp = totpStore.get(userId);
+  const keys = webauthnStore.get(userId) || [];
+  return {
+    totpEnabled: Boolean(totp),
+    backupCodesRemaining: totp ? totp.backupCodeHashes.length : 0,
+    securityKeys: keys.map((k) => ({
+      id: k.id,
+      name: k.name,
+      algorithm: k.algorithm,
+      transports: k.transports,
+      createdAt: k.createdAt,
+      lastUsedAt: k.lastUsedAt,
+      signCount: k.signCount,
+      publicKeySpki: k.publicKeySpki,
+    })),
+  };
+}
+
+function syncUser2faMeta(userId: string): void {
+  const meta = getUser2faMeta(userId);
+  state.users = state.users.map((u) =>
+    u.id === userId
+      ? {
+          ...u,
+          totpEnabled: meta.totpEnabled,
+          backupCodesRemaining: meta.backupCodesRemaining,
+          securityKeys: meta.securityKeys,
+        }
+      : u
+  );
+}
+
 function hasEnvAdmin(): boolean {
   return Boolean(process.env.FERROPROXY_ADMIN_PASSWORD && process.env.FERROPROXY_ADMIN_PASSWORD.trim().length > 0);
 }
 
 function getEnvAdminUser(): AdminUser {
   const email = (process.env.FERROPROXY_ADMIN_EMAIL || 'admin@ferroproxy.local').trim().toLowerCase();
+  const meta = getUser2faMeta('usr-env-admin');
   const existing = state.users.find((u) => u.id === 'usr-env-admin');
-  if (existing) return existing;
+  if (existing) return { ...existing, ...meta };
   return {
     id: 'usr-env-admin',
     name: 'Administrator (Env)',
@@ -250,6 +753,61 @@ function getEnvAdminUser(): AdminUser {
     enabled: true,
     allowedIps: [],
     createdAt: new Date().toISOString().slice(0, 10),
+    ...meta,
+  };
+}
+
+function findAdminById(id: string): AdminUser | undefined {
+  if (id === 'usr-env-admin' && hasEnvAdmin()) {
+    return getEnvAdminUser();
+  }
+  const found = state.users.find((u) => u.id === id);
+  if (!found) return undefined;
+  return { ...found, ...getUser2faMeta(found.id) };
+}
+
+function is2faEmergencyBypassActive(): boolean {
+  const raw = (process.env.FERROPROXY_DISABLE_2FA || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+function is2faEmergencyDisabledFor(email: string): boolean {
+  if (!is2faEmergencyBypassActive()) return false;
+  const emailFilter = (process.env.FERROPROXY_DISABLE_2FA_EMAIL || '').trim();
+  if (!emailFilter) return true;
+  const target = email.trim().toLowerCase();
+  return emailFilter
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .some((allowed) => allowed.length > 0 && allowed === target);
+}
+
+function userHas2faEnrolled(userId: string): boolean {
+  return totpStore.has(userId) || (webauthnStore.get(userId)?.length ?? 0) > 0;
+}
+
+function createWebAuthnLoginOptions(userId: string, rpId: string) {
+  const keys = webauthnStore.get(userId) || [];
+  if (keys.length === 0) return null;
+  pruneExpiredChallenges();
+  const challenge = base64UrlEncode(crypto.randomBytes(32));
+  webauthnChallenges.set(`login:${userId}`, {
+    challenge,
+    userId,
+    purpose: 'login',
+    rpId,
+    expiresAt: Date.now() + 5 * 60 * 1000,
+  });
+  return {
+    challenge,
+    rpId,
+    timeout: 60_000,
+    userVerification: 'discouraged' as const,
+    allowCredentials: keys.map((k) => ({
+      id: k.id,
+      type: 'public-key' as const,
+      transports: k.transports,
+    })),
   };
 }
 
@@ -424,6 +982,9 @@ function buildApp(): express.Express {
       allowedIps: parsedAllowedIps,
       createdAt: new Date().toISOString().slice(0, 10),
       lastLoginAt: nowStamp(),
+      totpEnabled: false,
+      backupCodesRemaining: 0,
+      securityKeys: [],
     };
 
     passwordStore.set(adminId, hashPasswordScrypt(cleanPassword));
@@ -432,7 +993,7 @@ function buildApp(): express.Express {
 
     appendAudit(newAdmin.email, clientIp, 'Erstes Admin-Konto eingerichtet', 'Benutzer', newAdmin.email);
 
-    const token = signToken(newAdmin, state.adminSecurity.sessionTtlHours);
+    const token = signSessionToken(newAdmin, state.adminSecurity.sessionTtlHours);
     res.status(201).json({
       token,
       user: newAdmin,
@@ -471,15 +1032,65 @@ function buildApp(): express.Express {
       return;
     }
 
+    const respondLoginSuccess = (authenticatedUser: AdminUser, auditLabel: string) => {
+      const twoFaEnrolled = userHas2faEnrolled(authenticatedUser.id);
+      const twoFaBypassed = is2faEmergencyDisabledFor(authenticatedUser.email);
+
+      if (twoFaEnrolled && !twoFaBypassed) {
+        const meta = getUser2faMeta(authenticatedUser.id);
+        const rpId = extractRpId(req);
+        const challengeToken = signPending2faToken(authenticatedUser);
+        const webauthnOptions = createWebAuthnLoginOptions(authenticatedUser.id, rpId);
+        res.json({
+          requires2fa: true,
+          challengeToken,
+          user: {
+            id: authenticatedUser.id,
+            name: authenticatedUser.name,
+            email: authenticatedUser.email,
+          },
+          methods: {
+            totp: meta.totpEnabled,
+            webauthn: meta.securityKeys.length > 0,
+            backupCodesRemaining: meta.backupCodesRemaining,
+          },
+          webauthnOptions,
+        });
+        return;
+      }
+
+      if (twoFaEnrolled && twoFaBypassed) {
+        console.warn(
+          `[WARNUNG] 2FA-Notfall-Bypass (FERROPROXY_DISABLE_2FA) für ${authenticatedUser.email} von IP ${clientIp} verwendet!`
+        );
+      }
+
+      resetAuthRateLimit(clientIp);
+      authenticatedUser.lastLoginAt = nowStamp();
+      appendAudit(
+        authenticatedUser.email,
+        clientIp,
+        twoFaEnrolled && twoFaBypassed
+          ? `${auditLabel} (2FA-Notfall-Bypass via Env)`
+          : auditLabel,
+        'Sicherheit',
+        authenticatedUser.email
+      );
+      const token = signSessionToken(authenticatedUser, state.adminSecurity.sessionTtlHours);
+      res.json({
+        token,
+        user: { ...authenticatedUser, ...getUser2faMeta(authenticatedUser.id) },
+        clientIp,
+        twoFaEmergencyDisabled: twoFaBypassed,
+        state,
+      });
+    };
+
     if (hasEnvAdmin()) {
       const envAdmin = getEnvAdminUser();
       const envPassword = process.env.FERROPROXY_ADMIN_PASSWORD || '';
       if (cleanEmail === envAdmin.email && timingSafeStringEqual(cleanPassword, envPassword)) {
-        resetAuthRateLimit(clientIp);
-        envAdmin.lastLoginAt = nowStamp();
-        appendAudit(envAdmin.email, clientIp, 'Angemeldet (Env-Admin)', 'Sicherheit', envAdmin.email);
-        const token = signToken(envAdmin, state.adminSecurity.sessionTtlHours);
-        res.json({ token, user: envAdmin, clientIp, state });
+        respondLoginSuccess(envAdmin, 'Angemeldet (Env-Admin)');
         return;
       }
     }
@@ -503,12 +1114,482 @@ function buildApp(): express.Express {
       return;
     }
 
-    resetAuthRateLimit(clientIp);
-    user.lastLoginAt = nowStamp();
-    appendAudit(user.email, clientIp, 'Admin angemeldet', 'Sicherheit', user.email);
-    const token = signToken(user, state.adminSecurity.sessionTtlHours);
-    res.json({ token, user, clientIp, state });
+    respondLoginSuccess(user, 'Admin angemeldet');
   });
+
+  // 2FA Schritt 2a: Verifizierung per Authenticator-App (TOTP) oder Wiederherstellungscode
+  app.post('/api/v1/auth/2fa/verify-totp', (req: Request, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSecs));
+      res.status(429).json({
+        error: `Zu viele 2FA-Versuche. Bitte in ${rate.retryAfterSecs} Sekunden erneut versuchen.`,
+      });
+      return;
+    }
+
+    if (
+      state.adminSecurity.enforceIpAllowlist &&
+      !ipAllowedByList(clientIp, state.adminSecurity.allowedCidrs, false)
+    ) {
+      res.status(403).json({ error: `Zugriff von IP ${clientIp} blockiert.` });
+      return;
+    }
+
+    const { challengeToken, code } = req.body as { challengeToken?: string; code?: string };
+    const pending = challengeToken ? verifyToken(challengeToken, '2fa_pending') : null;
+    if (!pending) {
+      res.status(401).json({ error: '2FA-Anmeldeanfrage ungültig oder abgelaufen. Bitte erneut anmelden.' });
+      return;
+    }
+
+    const user = findAdminById(pending.sub);
+    const totpRec = user ? totpStore.get(user.id) : undefined;
+    if (!user || !user.enabled || !totpRec) {
+      res.status(401).json({ error: 'Für dieses Konto ist keine Authenticator-App aktiv.' });
+      return;
+    }
+
+    if (user.allowedIps.length > 0 && !ipAllowedByList(clientIp, user.allowedIps, false)) {
+      res.status(403).json({ error: `Admin-Konto für IP ${clientIp} nicht freigegeben.` });
+      return;
+    }
+
+    const rawCode = String(code || '').trim();
+    const totpCheck = verifyTotpCode(totpRec.secretBase32, rawCode, totpRec.lastUsedStep);
+    let usedBackupCode = false;
+
+    if (totpCheck.valid) {
+      totpRec.lastUsedStep = totpCheck.step;
+    } else {
+      const normBackup = normalizeBackupCode(rawCode);
+      const matchIdx =
+        normBackup.length === 8
+          ? totpRec.backupCodeHashes.findIndex((rec) => verifyPasswordScrypt(normBackup, rec))
+          : -1;
+      if (matchIdx === -1) {
+        res.status(401).json({
+          error: 'Ungültiger 6-stelliger Authenticator-Code oder Wiederherstellungscode.',
+        });
+        return;
+      }
+      totpRec.backupCodeHashes.splice(matchIdx, 1);
+      usedBackupCode = true;
+      syncUser2faMeta(user.id);
+    }
+
+    revokedTokens.set(pending.jti, pending.exp);
+    webauthnChallenges.delete(`login:${user.id}`);
+    resetAuthRateLimit(clientIp);
+
+    const stateUser = state.users.find((u) => u.id === user.id);
+    if (stateUser) stateUser.lastLoginAt = nowStamp();
+    appendAudit(
+      user.email,
+      clientIp,
+      usedBackupCode ? 'Admin angemeldet (2FA Backup-Code)' : 'Admin angemeldet (2FA Authenticator-App)',
+      'Sicherheit',
+      user.email
+    );
+
+    const token = signSessionToken(user, state.adminSecurity.sessionTtlHours);
+    res.json({
+      token,
+      user: { ...user, lastLoginAt: nowStamp(), ...getUser2faMeta(user.id) },
+      clientIp,
+      state,
+    });
+  });
+
+  // 2FA Schritt 2b: Verifizierung per USB-Sicherheitsschlüssel (FIDO2 / WebAuthn)
+  app.post('/api/v1/auth/2fa/verify-webauthn', (req: Request, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSecs));
+      res.status(429).json({
+        error: `Zu viele 2FA-Versuche. Bitte in ${rate.retryAfterSecs} Sekunden erneut versuchen.`,
+      });
+      return;
+    }
+
+    if (
+      state.adminSecurity.enforceIpAllowlist &&
+      !ipAllowedByList(clientIp, state.adminSecurity.allowedCidrs, false)
+    ) {
+      res.status(403).json({ error: `Zugriff von IP ${clientIp} blockiert.` });
+      return;
+    }
+
+    const { challengeToken, credential } = req.body as {
+      challengeToken?: string;
+      credential?: {
+        id?: string;
+        rawId?: string;
+        clientDataJSON?: string;
+        authenticatorData?: string;
+        signature?: string;
+      };
+    };
+
+    const pending = challengeToken ? verifyToken(challengeToken, '2fa_pending') : null;
+    if (!pending) {
+      res.status(401).json({ error: '2FA-Anmeldeanfrage ungültig oder abgelaufen. Bitte erneut anmelden.' });
+      return;
+    }
+
+    const user = findAdminById(pending.sub);
+    if (!user || !user.enabled) {
+      res.status(401).json({ error: 'Admin-Konto deaktiviert oder nicht gefunden.' });
+      return;
+    }
+    if (user.allowedIps.length > 0 && !ipAllowedByList(clientIp, user.allowedIps, false)) {
+      res.status(403).json({ error: `Admin-Konto für IP ${clientIp} nicht freigegeben.` });
+      return;
+    }
+
+    const challengeRec = webauthnChallenges.get(`login:${user.id}`);
+    if (!challengeRec || challengeRec.expiresAt <= Date.now()) {
+      webauthnChallenges.delete(`login:${user.id}`);
+      res.status(401).json({ error: 'USB-Key-Challenge abgelaufen. Bitte erneut anmelden.' });
+      return;
+    }
+
+    const keys = webauthnStore.get(user.id) || [];
+    const credId = String(credential?.rawId || credential?.id || '');
+    const matchedKey = keys.find((k) => k.id === credId);
+    if (
+      !matchedKey ||
+      !credential?.clientDataJSON ||
+      !credential?.authenticatorData ||
+      !credential?.signature
+    ) {
+      res.status(401).json({ error: 'Unbekannter oder ungültiger USB-Sicherheitsschlüssel.' });
+      return;
+    }
+
+    try {
+      const { newSignCount } = verifyWebAuthnAssertion({
+        clientDataJSON: credential.clientDataJSON,
+        authenticatorData: credential.authenticatorData,
+        signature: credential.signature,
+        key: matchedKey,
+        expectedChallenge: challengeRec.challenge,
+        expectedRpId: challengeRec.rpId,
+      });
+      matchedKey.signCount = newSignCount;
+      matchedKey.lastUsedAt = nowStamp();
+      syncUser2faMeta(user.id);
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'USB-Key-Prüfung fehlgeschlagen.',
+      });
+      return;
+    }
+
+    webauthnChallenges.delete(`login:${user.id}`);
+    revokedTokens.set(pending.jti, pending.exp);
+    resetAuthRateLimit(clientIp);
+
+    const stateUser = state.users.find((u) => u.id === user.id);
+    if (stateUser) stateUser.lastLoginAt = nowStamp();
+    appendAudit(
+      user.email,
+      clientIp,
+      `Admin angemeldet (USB-Key: ${matchedKey.name})`,
+      'Sicherheit',
+      user.email
+    );
+
+    const token = signSessionToken(user, state.adminSecurity.sessionTtlHours);
+    res.json({
+      token,
+      user: { ...user, lastLoginAt: nowStamp(), ...getUser2faMeta(user.id) },
+      clientIp,
+      state,
+    });
+  });
+
+  // =========================================================================
+  // 2FA-Verwaltung für das aktuell angemeldete Admin-Konto
+  // =========================================================================
+  app.post('/api/v1/auth/2fa/totp/setup', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.authUser!;
+    pruneExpiredChallenges();
+    const secretBase32 = generateTotpSecret();
+    const otpauthUri = buildOtpAuthUri(user.email, secretBase32);
+    pendingTotpStore.set(user.id, {
+      secretBase32,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    try {
+      const qrDataUrl = await QRCode.toDataURL(otpauthUri, {
+        width: 220,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+      });
+      res.json({ secret: secretBase32, otpauthUri, qrDataUrl });
+    } catch {
+      res.status(500).json({ error: 'QR-Code konnte nicht erzeugt werden.' });
+    }
+  });
+
+  app.post('/api/v1/auth/2fa/totp/confirm', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const user = req.authUser!;
+    const pending = pendingTotpStore.get(user.id);
+    if (!pending || pending.expiresAt <= Date.now()) {
+      pendingTotpStore.delete(user.id);
+      res.status(400).json({ error: 'Einrichtung abgelaufen. Bitte neuen QR-Code anfordern.' });
+      return;
+    }
+
+    const code = String((req.body as { code?: string })?.code || '').trim();
+    const check = verifyTotpCode(pending.secretBase32, code);
+    if (!check.valid) {
+      res.status(400).json({
+        error: 'Der 6-stellige Code stimmt nicht. Bitte Uhrzeit auf dem Smartphone prüfen und erneut eingeben.',
+      });
+      return;
+    }
+
+    const backupCodes = generateBackupCodes(8);
+    totpStore.set(user.id, {
+      secretBase32: pending.secretBase32,
+      lastUsedStep: check.step,
+      backupCodeHashes: backupCodes.map((c) => hashPasswordScrypt(normalizeBackupCode(c))),
+    });
+    pendingTotpStore.delete(user.id);
+    syncUser2faMeta(user.id);
+
+    appendAudit(
+      user.email,
+      req.clientIpNormalized || '127.0.0.1',
+      '2FA Authenticator-App (TOTP) aktiviert',
+      'Sicherheit',
+      user.email
+    );
+
+    res.json({
+      backupCodes,
+      user: findAdminById(user.id) || user,
+      state,
+    });
+  });
+
+  app.post('/api/v1/auth/2fa/totp/disable', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const user = req.authUser!;
+    const password = String((req.body as { password?: string })?.password || '');
+
+    if (user.id === 'usr-env-admin' && hasEnvAdmin()) {
+      const envPwd = process.env.FERROPROXY_ADMIN_PASSWORD || '';
+      if (!timingSafeStringEqual(password, envPwd)) {
+        res.status(401).json({ error: 'Aktuelles Passwort ist nicht korrekt.' });
+        return;
+      }
+    } else {
+      const pwdRec = passwordStore.get(user.id);
+      if (!pwdRec || !verifyPasswordScrypt(password, pwdRec)) {
+        res.status(401).json({ error: 'Aktuelles Passwort ist nicht korrekt.' });
+        return;
+      }
+    }
+
+    totpStore.delete(user.id);
+    pendingTotpStore.delete(user.id);
+    syncUser2faMeta(user.id);
+
+    appendAudit(
+      user.email,
+      req.clientIpNormalized || '127.0.0.1',
+      '2FA Authenticator-App deaktiviert',
+      'Sicherheit',
+      user.email
+    );
+
+    res.json({
+      user: findAdminById(user.id) || user,
+      state,
+    });
+  });
+
+  app.post(
+    '/api/v1/auth/2fa/webauthn/register/options',
+    requireAdminAuth,
+    (req: AuthedRequest, res: Response) => {
+      const user = req.authUser!;
+      const attachment = (req.body as { attachment?: string })?.attachment === 'any'
+        ? undefined
+        : ('cross-platform' as const);
+
+      pruneExpiredChallenges();
+      const rpId = extractRpId(req);
+      const challenge = base64UrlEncode(crypto.randomBytes(32));
+      const existingKeys = webauthnStore.get(user.id) || [];
+
+      webauthnChallenges.set(`register:${user.id}`, {
+        challenge,
+        userId: user.id,
+        purpose: 'register',
+        rpId,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+
+      res.json({
+        options: {
+          challenge,
+          rp: { name: 'FerroProxy Admin', id: rpId },
+          user: {
+            id: base64UrlEncode(user.id),
+            name: user.email,
+            displayName: user.name,
+          },
+          pubKeyCredParams: [
+            { type: 'public-key', alg: -7 }, // ES256 (YubiKey / Nitrokey / SoloKey / Titan)
+            { type: 'public-key', alg: -257 }, // RS256 Fallback
+          ],
+          timeout: 60_000,
+          attestation: 'none',
+          authenticatorSelection: {
+            ...(attachment ? { authenticatorAttachment: attachment } : {}),
+            residentKey: 'discouraged',
+            userVerification: 'discouraged',
+          },
+          excludeCredentials: existingKeys.map((k) => ({
+            id: k.id,
+            type: 'public-key',
+            transports: k.transports,
+          })),
+        },
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/auth/2fa/webauthn/register/verify',
+    requireAdminAuth,
+    (req: AuthedRequest, res: Response) => {
+      const user = req.authUser!;
+      const challengeRec = webauthnChallenges.get(`register:${user.id}`);
+      if (!challengeRec || challengeRec.expiresAt <= Date.now()) {
+        webauthnChallenges.delete(`register:${user.id}`);
+        res.status(400).json({ error: 'Registrierungs-Challenge abgelaufen. Bitte erneut starten.' });
+        return;
+      }
+
+      const { name, credential } = req.body as {
+        name?: string;
+        credential?: {
+          id?: string;
+          rawId?: string;
+          clientDataJSON?: string;
+          attestationObject?: string;
+          authenticatorData?: string;
+          publicKeySpki?: string;
+          transports?: string[];
+        };
+      };
+
+      const cleanName = String(name || 'USB-Sicherheitsschlüssel')
+        .replace(/[\r\n\0]+/g, ' ')
+        .trim()
+        .slice(0, 60);
+
+      if (!credential?.clientDataJSON || !credential?.attestationObject || !credential?.rawId) {
+        res.status(400).json({ error: 'Unvollständige WebAuthn-Antwort.' });
+        return;
+      }
+
+      try {
+        const verified = verifyWebAuthnRegistration({
+          clientDataJSON: credential.clientDataJSON,
+          attestationObject: credential.attestationObject,
+          authenticatorData: credential.authenticatorData,
+          publicKeySpki: credential.publicKeySpki,
+          rawId: credential.rawId,
+          expectedChallenge: challengeRec.challenge,
+          expectedRpId: challengeRec.rpId,
+        });
+
+        const existingKeys = webauthnStore.get(user.id) || [];
+        if (existingKeys.some((k) => k.id === verified.credentialId)) {
+          res.status(409).json({ error: 'Dieser Sicherheitsschlüssel ist bereits registriert.' });
+          return;
+        }
+        if (existingKeys.length >= 10) {
+          res.status(400).json({ error: 'Maximal 10 Sicherheitsschlüssel pro Admin-Konto zulässig.' });
+          return;
+        }
+
+        const newKey: StoredWebAuthnKey = {
+          id: verified.credentialId,
+          name: cleanName || 'USB-Sicherheitsschlüssel',
+          algorithm: verified.algorithm,
+          transports: Array.isArray(credential.transports) && credential.transports.length > 0
+            ? credential.transports.map((t) => String(t).trim()).slice(0, 5)
+            : ['usb'],
+          createdAt: new Date().toISOString().slice(0, 10),
+          signCount: verified.signCount,
+          publicKeySpki: verified.publicKeySpki,
+        };
+
+        webauthnStore.set(user.id, [newKey, ...existingKeys]);
+        webauthnChallenges.delete(`register:${user.id}`);
+        syncUser2faMeta(user.id);
+
+        appendAudit(
+          user.email,
+          req.clientIpNormalized || '127.0.0.1',
+          `USB-Sicherheitsschlüssel registriert (${newKey.name})`,
+          'Sicherheit',
+          user.email
+        );
+
+        res.status(201).json({
+          key: newKey,
+          user: findAdminById(user.id) || user,
+          state,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Sicherheitsschlüssel konnte nicht verifiziert werden.',
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/v1/auth/2fa/webauthn/:keyId',
+    requireAdminAuth,
+    (req: AuthedRequest, res: Response) => {
+      const user = req.authUser!;
+      const keyId = req.params.keyId;
+      const existingKeys = webauthnStore.get(user.id) || [];
+      const target = existingKeys.find((k) => k.id === keyId);
+      if (!target) {
+        res.status(404).json({ error: 'Sicherheitsschlüssel nicht gefunden.' });
+        return;
+      }
+      webauthnStore.set(
+        user.id,
+        existingKeys.filter((k) => k.id !== keyId)
+      );
+      syncUser2faMeta(user.id);
+
+      appendAudit(
+        user.email,
+        req.clientIpNormalized || '127.0.0.1',
+        `USB-Sicherheitsschlüssel entfernt (${target.name})`,
+        'Sicherheit',
+        user.email
+      );
+
+      res.json({
+        user: findAdminById(user.id) || user,
+        state,
+      });
+    }
+  );
 
   app.post('/api/v1/auth/logout', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -523,7 +1604,13 @@ function buildApp(): express.Express {
   });
 
   app.get('/api/v1/auth/me', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    res.json({ user: req.authUser, clientIp: req.clientIpNormalized, state });
+    const freshUser = findAdminById(req.authUser!.id) || req.authUser!;
+    res.json({
+      user: freshUser,
+      clientIp: req.clientIpNormalized,
+      twoFaEmergencyDisabled: is2faEmergencyDisabledFor(freshUser.email),
+      state,
+    });
   });
 
   app.get('/api/v1/state', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
@@ -1233,14 +2320,17 @@ function buildApp(): express.Express {
       }
     }
 
+    const nextUserId = exists ? exists.id : body.id || `usr-${Date.now()}`;
+    const existing2fa = getUser2faMeta(nextUserId);
     const nextUser: AdminUser = {
-      id: exists ? exists.id : body.id || `usr-${Date.now()}`,
+      id: nextUserId,
       name: cleanName,
       email: cleanEmail,
       enabled: body.enabled !== false,
       allowedIps: cleanAllowedIps,
       createdAt: exists ? exists.createdAt : new Date().toISOString().slice(0, 10),
       lastLoginAt: exists?.lastLoginAt,
+      ...existing2fa,
     };
 
     if (body.password && body.password.length >= 8) {
@@ -1261,6 +2351,34 @@ function buildApp(): express.Express {
     res.json(state);
   });
 
+  app.post('/api/v1/users/:id/reset-2fa', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const { id } = req.params;
+    if (req.authUser?.id === id) {
+      res.status(400).json({
+        error: 'Bitte deaktivieren Sie Ihre eigene 2FA direkt im Tab „2FA (App & USB-Key)“.',
+      });
+      return;
+    }
+    const target = state.users.find((u) => u.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Admin-Konto nicht gefunden.' });
+      return;
+    }
+    totpStore.delete(id);
+    pendingTotpStore.delete(id);
+    webauthnStore.delete(id);
+    syncUser2faMeta(id);
+
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      '2FA für Admin-Konto zurückgesetzt',
+      'Sicherheit',
+      target.email
+    );
+    res.json(state);
+  });
+
   app.delete('/api/v1/users/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const { id } = req.params;
     if (req.authUser?.id === id) {
@@ -1270,6 +2388,9 @@ function buildApp(): express.Express {
     const target = state.users.find((u) => u.id === id);
     state.users = state.users.filter((u) => u.id !== id);
     passwordStore.delete(id);
+    totpStore.delete(id);
+    pendingTotpStore.delete(id);
+    webauthnStore.delete(id);
     if (target) {
       appendAudit(
         req.authUser!.email,
@@ -1310,15 +2431,14 @@ function buildApp(): express.Express {
       allowedOrigins: Array.isArray(nextSec.allowedOrigins)
         ? nextSec.allowedOrigins.map((o) => String(o).trim()).filter(Boolean)
         : [],
+      require2fa: Boolean(nextSec.require2fa),
     };
     appendAudit(
       req.authUser!.email,
       clientIp,
-      'Admin-IP-Sicherheit aktualisiert',
+      'Admin-Sicherheit aktualisiert',
       'Sicherheit',
-      state.adminSecurity.enforceIpAllowlist
-        ? `Aktiv (${cleanCidrs.length} CIDR-Regeln)`
-        : 'Allowlist deaktiviert'
+      `${state.adminSecurity.enforceIpAllowlist ? `IP-Allowlist (${cleanCidrs.length})` : 'IP-Allowlist aus'} · 2FA-Pflicht: ${state.adminSecurity.require2fa ? 'Aktiv' : 'Optional'}`
     );
     res.json(state);
   });
@@ -1370,6 +2490,12 @@ async function startServer(): Promise<void> {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`FerroProxy Server läuft auf http://0.0.0.0:${PORT}`);
+    if (is2faEmergencyBypassActive()) {
+      const scoped = (process.env.FERROPROXY_DISABLE_2FA_EMAIL || '').trim();
+      console.warn(
+        `[SICHERHEITSHINWEIS] FERROPROXY_DISABLE_2FA ist aktiv (${scoped ? `Konto: ${scoped}` : 'alle Admin-Konten'}). Nach der 2FA-Wiederherstellung Variable sofort entfernen und Server neu starten!`
+      );
+    }
   });
 }
 

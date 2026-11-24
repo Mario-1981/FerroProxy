@@ -1,5 +1,16 @@
 export type Scheme = 'http' | 'https';
 
+export interface AdminSecurityKeyInfo {
+  id: string; // Base64URL Credential-ID
+  name: string; // z. B. "YubiKey 5C NFC"
+  algorithm: 'ES256' | 'RS256';
+  transports: string[];
+  createdAt: string;
+  lastUsedAt?: string;
+  signCount: number;
+  publicKeySpki?: string; // Öffentlicher Schlüssel (Base64URL SPKI DER) für Rust/TOML-Export
+}
+
 export interface AdminUser {
   id: string;
   name: string;
@@ -8,6 +19,9 @@ export interface AdminUser {
   allowedIps: string[]; // Leere Liste = keine kontospezifische IP-Beschränkung
   createdAt: string;
   lastLoginAt?: string;
+  totpEnabled?: boolean;
+  backupCodesRemaining?: number;
+  securityKeys?: AdminSecurityKeyInfo[];
 }
 
 export interface AdminSecurityConfig {
@@ -15,6 +29,7 @@ export interface AdminSecurityConfig {
   allowedCidrs: string[];
   sessionTtlHours: number;
   allowedOrigins: string[];
+  require2fa?: boolean;
 }
 
 export interface CustomLocation {

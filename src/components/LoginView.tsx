@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { Lock, Moon, Shield, Sun, UserPlus } from 'lucide-react';
+import { ArrowLeft, KeyRound, Lock, Moon, Shield, Smartphone, Sun, UserPlus } from 'lucide-react';
 import type { AdminUser, ProxyState } from '../types/proxy';
+import {
+  authenticateSecurityKey,
+  isWebAuthnSupported,
+  mapWebAuthnError,
+  type WebAuthnAuthenticationOptionsJSON,
+} from '../utils/webauthn';
 
 interface LoginViewProps {
   needsBootstrap: boolean;
@@ -12,8 +18,20 @@ interface LoginViewProps {
     token: string;
     user: AdminUser;
     clientIp: string;
+    twoFaEmergencyDisabled?: boolean;
     state: ProxyState;
   }) => void;
+}
+
+interface Pending2faState {
+  challengeToken: string;
+  user: { id: string; name: string; email: string };
+  methods: {
+    totp: boolean;
+    webauthn: boolean;
+    backupCodesRemaining: number;
+  };
+  webauthnOptions: WebAuthnAuthenticationOptionsJSON | null;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
@@ -31,6 +49,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [allowedIpsInput, setAllowedIpsInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Schritt 2: 2FA-Challenge (Authenticator-App / USB-Key)
+  const [pending2fa, setPending2fa] = useState<Pending2faState | null>(null);
+  const [active2faTab, setActive2faTab] = useState<'totp' | 'webauthn'>('totp');
+  const [totpCode, setTotpCode] = useState('');
+  const [verifyingKey, setVerifyingKey] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,14 +92,37 @@ export const LoginView: React.FC<LoginViewProps> = ({
         body: JSON.stringify(body),
       });
       const data = (await res.json()) as {
+        requires2fa?: boolean;
+        challengeToken?: string;
+        methods?: { totp: boolean; webauthn: boolean; backupCodesRemaining: number };
+        webauthnOptions?: WebAuthnAuthenticationOptionsJSON | null;
         token?: string;
         user?: AdminUser;
         clientIp?: string;
+        twoFaEmergencyDisabled?: boolean;
         state?: ProxyState;
         error?: string;
       };
 
-      if (!res.ok || !data.token || !data.user || !data.state) {
+      if (!res.ok) {
+        setError(data.error || 'Anmeldung fehlgeschlagen.');
+        return;
+      }
+
+      if (data.requires2fa && data.challengeToken && data.user && data.methods) {
+        setPending2fa({
+          challengeToken: data.challengeToken,
+          user: { id: data.user.id, name: data.user.name, email: data.user.email },
+          methods: data.methods,
+          webauthnOptions: data.webauthnOptions || null,
+        });
+        setActive2faTab(data.methods.webauthn && !data.methods.totp ? 'webauthn' : 'totp');
+        setTotpCode('');
+        setPassword('');
+        return;
+      }
+
+      if (!data.token || !data.user || !data.state) {
         setError(data.error || 'Anmeldung fehlgeschlagen.');
         return;
       }
@@ -84,6 +131,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         token: data.token,
         user: data.user,
         clientIp: data.clientIp || clientIp,
+        twoFaEmergencyDisabled: Boolean(data.twoFaEmergencyDisabled),
         state: data.state,
       });
     } catch {
@@ -91,6 +139,88 @@ export const LoginView: React.FC<LoginViewProps> = ({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleVerifyTotp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pending2fa) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/v1/auth/2fa/verify-totp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeToken: pending2fa.challengeToken,
+          code: totpCode.trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        user?: AdminUser;
+        clientIp?: string;
+        state?: ProxyState;
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.user || !data.state) {
+        setError(data.error || '2FA-Code ungültig.');
+        return;
+      }
+      onAuthenticated({
+        token: data.token,
+        user: data.user,
+        clientIp: data.clientIp || clientIp,
+        state: data.state,
+      });
+    } catch {
+      setError('Verbindung zum Server fehlgeschlagen.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerifyWebAuthn = async () => {
+    if (!pending2fa || !pending2fa.webauthnOptions) return;
+    setError(null);
+    setVerifyingKey(true);
+    try {
+      const assertion = await authenticateSecurityKey(pending2fa.webauthnOptions);
+      const res = await fetch('/api/v1/auth/2fa/verify-webauthn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeToken: pending2fa.challengeToken,
+          credential: assertion,
+        }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        user?: AdminUser;
+        clientIp?: string;
+        state?: ProxyState;
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.user || !data.state) {
+        setError(data.error || 'USB-Sicherheitsschlüssel wurde abgewiesen.');
+        return;
+      }
+      onAuthenticated({
+        token: data.token,
+        user: data.user,
+        clientIp: data.clientIp || clientIp,
+        state: data.state,
+      });
+    } catch (err) {
+      setError(mapWebAuthnError(err));
+    } finally {
+      setVerifyingKey(false);
+    }
+  };
+
+  const cancel2fa = () => {
+    setPending2fa(null);
+    setTotpCode('');
+    setError(null);
   };
 
   return (
@@ -130,17 +260,25 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div className="space-y-4">
               <div className="inline-flex items-center gap-2 text-xs font-semibold text-orange-700 dark:text-orange-400">
                 <Shield className="w-4 h-4" />
-                <span>Benutzer- & IP-Zugriffskontrolle</span>
+                <span>
+                  {pending2fa
+                    ? 'Zwei-Faktor-Authentifizierung'
+                    : 'Benutzer-, 2FA- & IP-Zugriffskontrolle'}
+                </span>
               </div>
               <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                {needsBootstrap
-                  ? 'Administrator-Konto einrichten'
-                  : 'Anmeldung am Proxy Manager'}
+                {pending2fa
+                  ? 'Zweiten Faktor bestätigen'
+                  : needsBootstrap
+                    ? 'Administrator-Konto einrichten'
+                    : 'Anmeldung am Proxy Manager'}
               </h1>
               <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                {needsBootstrap
-                  ? 'Erstellen Sie das erste Administrator-Konto. Das Passwort wird serverseitig mit Salt gehasht und schützt ab sofort alle Admin-Routen sowie den Rust-Konfigurationsexport.'
-                  : 'Melden Sie sich mit Ihrem FerroProxy-Admin-Konto an. Jede Anfrage wird serverseitig anhand Ihres Kontos und der hinterlegten IP/CIDR-Regeln geprüft.'}
+                {pending2fa
+                  ? `Passwort für „${pending2fa.user.email}“ wurde bestätigt. Schließen Sie die Anmeldung per Authenticator-App (TOTP) oder USB-Sicherheitsschlüssel (FIDO2) ab.`
+                  : needsBootstrap
+                    ? 'Erstellen Sie das erste Administrator-Konto. Das Passwort wird serverseitig mit Salt gehasht. Nach dem Login können Sie direkt eine Authenticator-App und USB-Sicherheitsschlüssel aktivieren.'
+                    : 'Melden Sie sich mit Ihrem FerroProxy-Admin-Konto an. Jede Anfrage wird serverseitig anhand Ihres Kontos, optionaler 2FA und der IP/CIDR-Regeln geprüft.'}
               </p>
             </div>
 
@@ -158,128 +296,264 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-500 dark:text-slate-400">Sitzungsschutz</dt>
+                <dt className="text-slate-500 dark:text-slate-400">2FA-Verfahren</dt>
                 <dd className="font-mono text-slate-700 dark:text-slate-300">
-                  Bearer HS256 · scrypt / Argon2id
+                  TOTP (RFC 6238) · FIDO2 USB
                 </dd>
               </div>
             </dl>
           </div>
 
           {/* Right Form Column */}
-          <form onSubmit={handleSubmit} className="lg:col-span-7 p-8 space-y-5">
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                {needsBootstrap ? 'Ersteinrichtung abschließen' : 'Zugangsdaten eingeben'}
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                {needsBootstrap
-                  ? 'Nach dem Anlegen wird der Einrichtungs-Endpunkt automatisch gesperrt.'
-                  : 'Weitere Admin-Konten und IP-Regeln können nach der Anmeldung verwaltet werden.'}
-              </p>
-            </div>
-
-            {error && (
-              <div
-                role="alert"
-                className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg"
-              >
-                {error}
+          {pending2fa ? (
+            <div className="lg:col-span-7 p-8 space-y-5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                    Zwei-Faktor-Prüfung
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Konto: <span className="font-mono">{pending2fa.user.email}</span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={cancel2fa}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Zurück
+                </button>
               </div>
-            )}
 
-            {needsBootstrap && (
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Name des Administrators
-                </span>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-                />
-              </label>
-            )}
+              {pending2fa.methods.totp && pending2fa.methods.webauthn && (
+                <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActive2faTab('totp');
+                      setError(null);
+                    }}
+                    className={`flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors ${
+                      active2faTab === 'totp'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    Authenticator-App
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActive2faTab('webauthn');
+                      setError(null);
+                    }}
+                    className={`flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md transition-colors ${
+                      active2faTab === 'webauthn'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    USB-Sicherheitsschlüssel
+                  </button>
+                </div>
+              )}
 
-            <label className="block">
-              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                E-Mail-Adresse
-              </span>
-              <input
-                type="email"
-                required
-                autoComplete="username"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@meinedomain.de"
-                className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-              />
-            </label>
+              {error && (
+                <div
+                  role="alert"
+                  className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg"
+                >
+                  {error}
+                </div>
+              )}
 
-            <label className="block">
-              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Passwort {needsBootstrap ? '(mind. 8 Zeichen)' : ''}
-              </span>
-              <input
-                type="password"
-                required
-                minLength={needsBootstrap ? 8 : 1}
-                autoComplete={needsBootstrap ? 'new-password' : 'current-password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-              />
-            </label>
+              {active2faTab === 'totp' && pending2fa.methods.totp && (
+                <form onSubmit={handleVerifyTotp} className="space-y-4">
+                  <label className="block">
+                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      6-stelliger Einmalcode (oder 8-stelliger Backup-Code)
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      autoFocus
+                      autoComplete="one-time-code"
+                      inputMode="text"
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      placeholder="123 456 oder XXXX-XXXX"
+                      className="w-full px-3.5 py-2.5 font-mono text-base tracking-widest text-center bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                    />
+                  </label>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Öffnen Sie Ihre Authenticator-App (z. B. Aegis, 2FAS, Bitwarden, Google
+                    Authenticator) oder verwenden Sie einen Ihrer {pending2fa.methods.backupCodesRemaining}{' '}
+                    verbleibenden Backup-Codes.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={submitting || totpCode.trim().length < 6}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 disabled:opacity-60 rounded-lg transition-colors"
+                  >
+                    <Smartphone className="w-4 h-4" />
+                    {submitting ? 'Code wird geprüft…' : 'Code bestätigen & anmelden'}
+                  </button>
+                </form>
+              )}
 
-            {needsBootstrap && (
-              <>
+              {active2faTab === 'webauthn' && pending2fa.methods.webauthn && (
+                <div className="space-y-4">
+                  <div className="p-5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-center space-y-2.5">
+                    <div className="w-11 h-11 mx-auto rounded-lg bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-400 flex items-center justify-center">
+                      <KeyRound className="w-5 h-5" />
+                    </div>
+                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                      USB-Sicherheitsschlüssel (FIDO2 / WebAuthn)
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                      Stecken Sie Ihren YubiKey, Nitrokey, SoloKey oder Titan Key ein und klicken
+                      Sie unten auf prüfen. Berühren Sie den Schlüssel, sobald er blinkt.
+                    </p>
+                  </div>
+
+                  {!isWebAuthnSupported() && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      Dieser Browser unterstützt keine WebAuthn-Sicherheitsschlüssel.
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={verifyingKey || !isWebAuthnSupported()}
+                    onClick={() => void handleVerifyWebAuthn()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 disabled:opacity-60 rounded-lg transition-colors"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    {verifyingKey
+                      ? 'Warte auf USB-Sicherheitsschlüssel…'
+                      : 'USB-Sicherheitsschlüssel jetzt prüfen'}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="lg:col-span-7 p-8 space-y-5">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  {needsBootstrap ? 'Ersteinrichtung abschließen' : 'Zugangsdaten eingeben'}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  {needsBootstrap
+                    ? 'Nach dem Anlegen wird der Einrichtungs-Endpunkt automatisch gesperrt.'
+                    : 'Weitere Admin-Konten, 2FA (App & USB-Key) und IP-Regeln können nach der Anmeldung verwaltet werden.'}
+                </p>
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg"
+                >
+                  {error}
+                </div>
+              )}
+
+              {needsBootstrap && (
                 <label className="block">
                   <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    Passwort bestätigen
-                  </span>
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    autoComplete="new-password"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="••••••••••••"
-                    className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    Optionale IP/CIDR-Einschränkung für dieses Konto (leer = alle IPs)
+                    Name des Administrators
                   </span>
                   <input
                     type="text"
-                    value={allowedIpsInput}
-                    onChange={(e) => setAllowedIpsInput(e.target.value)}
-                    placeholder={`z. B. ${clientIp}/32, 10.8.0.0/24`}
-                    className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                   />
                 </label>
-              </>
-            )}
+              )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 disabled:opacity-60 rounded-lg transition-colors"
-            >
-              {needsBootstrap ? <UserPlus className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
-              {submitting
-                ? 'Wird geprüft…'
-                : needsBootstrap
-                  ? 'Administrator anlegen & anmelden'
-                  : 'Anmelden'}
-            </button>
-          </form>
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  E-Mail-Adresse
+                </span>
+                <input
+                  type="email"
+                  required
+                  autoComplete="username"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="admin@meinedomain.de"
+                  className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                />
+              </label>
+
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Passwort {needsBootstrap ? '(mind. 8 Zeichen)' : ''}
+                </span>
+                <input
+                  type="password"
+                  required
+                  minLength={needsBootstrap ? 8 : 1}
+                  autoComplete={needsBootstrap ? 'new-password' : 'current-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                />
+              </label>
+
+              {needsBootstrap && (
+                <>
+                  <label className="block">
+                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Passwort bestätigen
+                    </span>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="••••••••••••"
+                      className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Optionale IP/CIDR-Einschränkung für dieses Konto (leer = alle IPs)
+                    </span>
+                    <input
+                      type="text"
+                      value={allowedIpsInput}
+                      onChange={(e) => setAllowedIpsInput(e.target.value)}
+                      placeholder={`z. B. ${clientIp}/32, 10.8.0.0/24`}
+                      className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                    />
+                  </label>
+                </>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 disabled:opacity-60 rounded-lg transition-colors"
+              >
+                {needsBootstrap ? <UserPlus className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+                {submitting
+                  ? 'Wird geprüft…'
+                  : needsBootstrap
+                    ? 'Administrator anlegen & anmelden'
+                    : 'Anmelden'}
+              </button>
+            </form>
+          )}
         </div>
       </main>
     </div>

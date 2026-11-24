@@ -32,6 +32,7 @@ jsonwebtoken = "9.3"
 maxminddb = { version = "0.24", features = ["mmap"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = "0.13"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -169,6 +170,11 @@ async fn run_server(config_path: PathBuf) -> Result<()> {
 
     let cfg = AppConfig::load_or_default(&config_path)?;
     info!(path = %config_path.display(), "FerroProxy Konfiguration geladen");
+    if auth::is_2fa_emergency_bypass_active() {
+        tracing::warn!(
+            "SICHERHEITSHINWEIS: FERROPROXY_DISABLE_2FA ist aktiv — Admin-2FA ist im Notfall-Modus deaktiviert! Nach der Wiederherstellung Variable sofort entfernen und Dienst neu starten."
+        );
+    }
 
     let shared_config = Arc::new(ArcSwap::from_pointee(cfg.clone()));
     let acme_store = Arc::new(AcmeChallengeStore::new());
@@ -311,13 +317,17 @@ use anyhow::{Result, anyhow};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::http::{HeaderMap, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ipnet::IpNet;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use rand_core::{OsRng, RngCore};
+use ring::{constant_time, hmac, signature};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::config::{AdminSecurityConfig, AdminUser, AppConfig};
+use crate::config::{AdminSecurityConfig, AdminUser, AppConfig, WebAuthnKey};
 
 /// Aktueller Unix-Timestamp in Sekunden ohne externe Zeit-Crate (spart \`chrono\`).
 pub fn unix_timestamp() -> usize {
@@ -331,8 +341,16 @@ pub fn unix_timestamp() -> usize {
 pub struct Claims {
     pub sub: String,
     pub email: String,
+    #[serde(default = "default_session_purpose")]
+    pub purpose: String, // "session" | "2fa_pending"
+    #[serde(default)]
+    pub challenge: Option<String>, // Einmalige WebAuthn-Challenge bei "2fa_pending"
     pub iat: usize,
     pub exp: usize,
+}
+
+fn default_session_purpose() -> String {
+    "session".into()
 }
 
 pub struct JwtSigner {
@@ -363,6 +381,8 @@ impl JwtSigner {
         let claims = Claims {
             sub: admin.id.clone(),
             email: admin.email.clone(),
+            purpose: "session".into(),
+            challenge: None,
             iat: now,
             exp: now + (ttl_hours.max(1) as usize) * 3600,
         };
@@ -370,9 +390,40 @@ impl JwtSigner {
             .map_err(|e| anyhow!("JWT-Signierung fehlgeschlagen: {e}"))
     }
 
+    /// Kurzlebiges 2FA-Zwischentoken (5 Min.), streng von regulären Session-JWTs isoliert.
+    pub fn issue_pending_2fa_token(
+        &self,
+        admin: &AdminUser,
+        webauthn_challenge: Option<String>,
+    ) -> Result<String> {
+        let now = unix_timestamp();
+        let claims = Claims {
+            sub: admin.id.clone(),
+            email: admin.email.clone(),
+            purpose: "2fa_pending".into(),
+            challenge: webauthn_challenge,
+            iat: now,
+            exp: now + 300,
+        };
+        encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
+            .map_err(|e| anyhow!("2FA-Token-Signierung fehlgeschlagen: {e}"))
+    }
+
     pub fn verify_token(&self, token: &str) -> Result<Claims> {
         let validation = Validation::new(Algorithm::HS256);
         let data = decode::<Claims>(token, &self.decoding, &validation)?;
+        if data.claims.purpose != "session" {
+            return Err(anyhow!("Ungültiger Token-Zweck (2FA noch ausstehend)"));
+        }
+        Ok(data.claims)
+    }
+
+    pub fn verify_pending_2fa_token(&self, token: &str) -> Result<Claims> {
+        let validation = Validation::new(Algorithm::HS256);
+        let data = decode::<Claims>(token, &self.decoding, &validation)?;
+        if data.claims.purpose != "2fa_pending" {
+            return Err(anyhow!("Ungültiger 2FA-Challenge-Token"));
+        }
         Ok(data.claims)
     }
 
@@ -386,6 +437,163 @@ impl JwtSigner {
         let data = decode::<T>(token, &self.decoding, &validation)?;
         Ok(data.claims)
     }
+}
+
+/// Erzeugt eine kryptografische 32-Byte Base64URL-Challenge für WebAuthn / FIDO2
+pub fn random_webauthn_challenge() -> String {
+    let mut buf = [0u8; 32];
+    OsRng.fill_bytes(&mut buf);
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Minimaler RFC-4648 Base32-Decoder ohne externe Crate
+fn decode_base32(input: &str) -> Option<Vec<u8>> {
+    let mut bits: u32 = 0;
+    let mut value: u32 = 0;
+    let mut out = Vec::with_capacity(input.len() * 5 / 8);
+    for ch in input.bytes() {
+        if ch == b' ' || ch == b'-' || ch == b'=' {
+            continue;
+        }
+        let digit = match ch {
+            b'A'..=b'Z' => (ch - b'A') as u32,
+            b'a'..=b'z' => (ch - b'a') as u32,
+            b'2'..=b'7' => (ch - b'2' + 26) as u32,
+            _ => return None,
+        };
+        value = (value << 5) | digit;
+        bits += 5;
+        if bits >= 8 {
+            out.push(((value >> (bits - 8)) & 0xff) as u8);
+            bits -= 8;
+        }
+    }
+    Some(out)
+}
+
+/// Prüft, ob der Notfall-Bypass \`FERROPROXY_DISABLE_2FA\` über die Linux-Konsole aktiv ist
+pub fn is_2fa_emergency_bypass_active() -> bool {
+    match std::env::var("FERROPROXY_DISABLE_2FA") {
+        Ok(val) => matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => false,
+    }
+}
+
+/// Prüft, ob 2FA per Env-Variable für eine bestimmte Admin-E-Mail im Notfall abgeschaltet ist
+pub fn is_2fa_emergency_disabled_for(email: &str) -> bool {
+    if !is_2fa_emergency_bypass_active() {
+        return false;
+    }
+    match std::env::var("FERROPROXY_DISABLE_2FA_EMAIL") {
+        Ok(filter) if !filter.trim().is_empty() => {
+            let target = email.trim().to_ascii_lowercase();
+            filter
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .any(|allowed| !allowed.is_empty() && allowed == target)
+        }
+        _ => true,
+    }
+}
+
+/// Prüft einen 6-stelligen RFC-6238 TOTP-Code (±30s Toleranz) über das bereits enthaltene \`ring\`
+pub fn verify_totp_rfc6238(secret_base32: &str, raw_code: &str) -> bool {
+    let code: String = raw_code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if code.len() != 6 {
+        return false;
+    }
+    let Some(secret) = decode_base32(secret_base32) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
+    let now_step = (unix_timestamp() as u64) / 30;
+    for delta in [-1i64, 0, 1] {
+        let step = (now_step as i64 + delta).max(0) as u64;
+        let tag = hmac::sign(&key, &step.to_be_bytes());
+        let bytes = tag.as_ref();
+        let offset = (bytes[bytes.len() - 1] & 0x0f) as usize;
+        let bin = ((bytes[offset] as u32 & 0x7f) << 24)
+            | ((bytes[offset + 1] as u32) << 16)
+            | ((bytes[offset + 2] as u32) << 8)
+            | (bytes[offset + 3] as u32);
+        let expected = format!("{:06}", bin % 1_000_000);
+        if constant_time::verify_slices_are_equal(code.as_bytes(), expected.as_bytes()).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifiziert eine FIDO2 / WebAuthn USB-Key Assertion (ES256 P-256) nativ mit \`ring\` (0 extra Crates)
+pub fn verify_webauthn_assertion(
+    key: &WebAuthnKey,
+    client_data_b64: &str,
+    auth_data_b64: &str,
+    signature_b64: &str,
+    expected_challenge: &str,
+    expected_rp_id: &str,
+) -> Result<u32> {
+    let client_data_raw = URL_SAFE_NO_PAD
+        .decode(client_data_b64)
+        .map_err(|_| anyhow!("Ungültiges clientDataJSON Base64URL"))?;
+    let client_json: serde_json::Value = serde_json::from_slice(&client_data_raw)
+        .map_err(|_| anyhow!("Ungültiges clientDataJSON"))?;
+
+    if client_json.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
+        return Err(anyhow!("Ungültiger WebAuthn-Typ"));
+    }
+    let challenge = client_json
+        .get("challenge")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if constant_time::verify_slices_are_equal(challenge.as_bytes(), expected_challenge.as_bytes()).is_err() {
+        return Err(anyhow!("WebAuthn-Challenge ungültig"));
+    }
+
+    let auth_data = URL_SAFE_NO_PAD
+        .decode(auth_data_b64)
+        .map_err(|_| anyhow!("Ungültige authenticatorData"))?;
+    if auth_data.len() < 37 {
+        return Err(anyhow!("authenticatorData zu kurz"));
+    }
+    let expected_rp_hash = Sha256::digest(expected_rp_id.as_bytes());
+    if constant_time::verify_slices_are_equal(&auth_data[..32], expected_rp_hash.as_slice()).is_err() {
+        return Err(anyhow!("RP-ID-Hash stimmt nicht überein"));
+    }
+    if (auth_data[32] & 0x01) == 0 {
+        return Err(anyhow!("Benutzerpräsenz (UP-Bit) nicht gesetzt"));
+    }
+    let new_sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+    if (key.sign_count > 0 || new_sign_count > 0) && new_sign_count <= key.sign_count {
+        return Err(anyhow!("Verdächtiger Signaturzähler (möglicher Klon-Key)"));
+    }
+
+    let spki = URL_SAFE_NO_PAD
+        .decode(&key.public_key_spki)
+        .map_err(|_| anyhow!("Ungültiger gespeicherter SPKI Public Key"))?;
+    // Bei ES256 (P-256) liegen die 65 Bytes (0x04 || X || Y) am Ende des 91-Byte SPKI-DER
+    if key.algorithm != "ES256" || spki.len() < 65 {
+        return Err(anyhow!("Nur ES256 (P-256) FIDO2-Schlüssel werden im nativen Binary verifiziert"));
+    }
+    let uncompressed_point = &spki[spki.len() - 65..];
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(signature_b64)
+        .map_err(|_| anyhow!("Ungültige Signatur-Kodierung"))?;
+
+    let client_hash = Sha256::digest(&client_data_raw);
+    let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+    signed_payload.extend_from_slice(&auth_data);
+    signed_payload.extend_from_slice(client_hash.as_slice());
+
+    let verifier = signature::UnparsedPublicKey::new(
+        &signature::ECDSA_P256_SHA256_ASN1,
+        uncompressed_point,
+    );
+    verifier
+        .verify(&signed_payload, &sig_bytes)
+        .map_err(|_| anyhow!("Kryptografische USB-Key-Signatur ungültig"))?;
+
+    Ok(new_sign_count)
 }
 
 /// Hasht ein Passwort sicher mit Argon2id und kryptografischem Salt
@@ -674,6 +882,8 @@ pub struct AdminSecurityConfig {
     pub session_ttl_hours: u64,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub require_2fa: bool,
 }
 
 impl Default for AdminSecurityConfig {
@@ -683,9 +893,24 @@ impl Default for AdminSecurityConfig {
             allowed_cidrs: vec!["127.0.0.1/32".into(), "::1/128".into()],
             session_ttl_hours: default_session_ttl(),
             allowed_origins: Vec::new(),
+            require_2fa: false,
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebAuthnKey {
+    pub id: String,              // Base64URL Credential-ID
+    pub name: String,            // z. B. "YubiKey 5C NFC"
+    #[serde(default = "default_webauthn_alg")]
+    pub algorithm: String,       // "ES256" | "RS256"
+    #[serde(default)]
+    pub public_key_spki: String, // Öffentlicher Schlüssel (Base64URL SPKI DER)
+    #[serde(default)]
+    pub sign_count: u32,
+}
+
+fn default_webauthn_alg() -> String { "ES256".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminUser {
@@ -697,6 +922,12 @@ pub struct AdminUser {
     pub password_hash: String, // Argon2id PHC String
     #[serde(default)]
     pub allowed_ips: Vec<String>, // Optionale IP/CIDR-Einschränkung pro Admin-Konto
+    #[serde(default)]
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub totp_secret_env: Option<String>, // Env-Name für Base32-TOTP-Secret (kein Klartext in TOML)
+    #[serde(default)]
+    pub webauthn_keys: Vec<WebAuthnKey>,
 }
 
 fn default_http_listen() -> String { "0.0.0.0:80".into() }
@@ -3059,11 +3290,12 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::cors::CorsLayer;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::auth::{
     authorize_admin_request, check_global_admin_ip, hash_password, ip_allowed_by_cidrs,
-    unix_timestamp, verify_password,
+    is_2fa_emergency_disabled_for, random_webauthn_challenge, unix_timestamp, verify_password,
+    verify_totp_rfc6238, verify_webauthn_assertion,
 };
 use crate::config::{
     AccessList, AdminSecurityConfig, AdminUser, AppConfig, CrowdSecConfig, GeoIpConfig, ProxyHost,
@@ -3082,6 +3314,21 @@ struct BootstrapPayload {
 struct LoginPayload {
     email: String,
     password: String,
+}
+
+#[derive(Deserialize)]
+struct VerifyTotpPayload {
+    challenge_token: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct VerifyWebAuthnPayload {
+    challenge_token: String,
+    credential_id: String,
+    client_data_json: String,
+    authenticator_data: String,
+    signature: String,
 }
 
 #[derive(Deserialize)]
@@ -3119,6 +3366,8 @@ pub async fn serve_admin_api(addr: SocketAddr, ctx: Arc<ProxyContext>) -> Result
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/bootstrap", post(bootstrap_admin))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/2fa/verify-totp", post(verify_login_totp))
+        .route("/api/v1/auth/2fa/verify-webauthn", post(verify_login_webauthn))
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/users", get(list_admins).post(upsert_admin))
         .route("/api/v1/users/{id}", delete(delete_admin))
@@ -3171,6 +3420,9 @@ async fn bootstrap_admin(
         enabled: true,
         password_hash,
         allowed_ips: Vec::new(),
+        totp_enabled: false,
+        totp_secret_env: None,
+        webauthn_keys: Vec::new(),
     };
 
     let token = ctx
@@ -3211,6 +3463,84 @@ async fn login(
         ));
     }
 
+    let two_fa_enrolled = admin.totp_enabled || !admin.webauthn_keys.is_empty();
+    let two_fa_bypassed = is_2fa_emergency_disabled_for(&admin.email);
+
+    // Schritt 2 erzwingen, sobald TOTP oder USB-Sicherheitsschlüssel (FIDO2) hinterlegt sind
+    // (es sei denn, FERROPROXY_DISABLE_2FA=true wurde per Linux-Konsole im Notfall gesetzt)
+    if two_fa_enrolled && !two_fa_bypassed {
+        let webauthn_challenge = if !admin.webauthn_keys.is_empty() {
+            Some(random_webauthn_challenge())
+        } else {
+            None
+        };
+        let challenge_token = ctx
+            .jwt_signer
+            .issue_pending_2fa_token(admin, webauthn_challenge.clone())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        return Ok(Json(json!({
+            "requires_2fa": true,
+            "challenge_token": challenge_token,
+            "methods": {
+                "totp": admin.totp_enabled,
+                "webauthn": !admin.webauthn_keys.is_empty(),
+            },
+            "webauthn_challenge": webauthn_challenge,
+            "allow_credentials": admin.webauthn_keys.iter().map(|k| &k.id).collect::<Vec<_>>(),
+        })));
+    }
+
+    if two_fa_enrolled && two_fa_bypassed {
+        warn!(
+            email = %admin.email,
+            ip = %peer.ip(),
+            "Admin-Login mit aktivem 2FA-Notfall-Bypass (FERROPROXY_DISABLE_2FA)"
+        );
+    }
+
+    let token = ctx
+        .jwt_signer
+        .issue_token(admin, cfg.admin_security.session_ttl_hours)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "token": token,
+        "two_fa_emergency_disabled": two_fa_bypassed,
+        "user": { "id": admin.id, "name": admin.name, "email": admin.email }
+    })))
+}
+
+async fn verify_login_totp(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(payload): Json<VerifyTotpPayload>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cfg = ctx.config.load();
+    check_global_admin_ip(&cfg.admin_security, peer.ip())?;
+
+    let pending = ctx
+        .jwt_signer
+        .verify_pending_2fa_token(&payload.challenge_token)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "2FA-Challenge ungültig oder abgelaufen".into()))?;
+
+    let admin = cfg
+        .admins
+        .iter()
+        .find(|u| u.id == pending.sub && u.enabled)
+        .ok_or((StatusCode::UNAUTHORIZED, "Admin-Konto nicht gefunden".into()))?;
+
+    let env_name = admin
+        .totp_secret_env
+        .as_deref()
+        .ok_or((StatusCode::BAD_REQUEST, "Kein TOTP-Secret konfiguriert".into()))?;
+    let secret = std::env::var(env_name)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, format!("Umgebungsvariable {env_name} nicht gesetzt")))?;
+
+    if !verify_totp_rfc6238(&secret, &payload.code) {
+        return Err((StatusCode::UNAUTHORIZED, "Ungültiger 6-stelliger Authenticator-Code".into()));
+    }
+
     let token = ctx
         .jwt_signer
         .issue_token(admin, cfg.admin_security.session_ttl_hours)
@@ -3219,6 +3549,69 @@ async fn login(
     Ok(Json(json!({
         "token": token,
         "user": { "id": admin.id, "name": admin.name, "email": admin.email }
+    })))
+}
+
+async fn verify_login_webauthn(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<VerifyWebAuthnPayload>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    check_global_admin_ip(&cfg.admin_security, peer.ip())?;
+
+    let pending = ctx
+        .jwt_signer
+        .verify_pending_2fa_token(&payload.challenge_token)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "2FA-Challenge ungültig oder abgelaufen".into()))?;
+    let expected_challenge = pending
+        .challenge
+        .as_deref()
+        .ok_or((StatusCode::BAD_REQUEST, "Keine WebAuthn-Challenge im Token".into()))?;
+
+    let rp_id = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| h.split(':').next().unwrap_or("localhost").to_ascii_lowercase())
+        .unwrap_or_else(|| "localhost".into());
+
+    let admin = cfg
+        .admins
+        .iter_mut()
+        .find(|u| u.id == pending.sub && u.enabled)
+        .ok_or((StatusCode::UNAUTHORIZED, "Admin-Konto nicht gefunden".into()))?;
+
+    let key = admin
+        .webauthn_keys
+        .iter_mut()
+        .find(|k| k.id == payload.credential_id)
+        .ok_or((StatusCode::UNAUTHORIZED, "Unbekannter USB-Sicherheitsschlüssel".into()))?;
+
+    let new_count = verify_webauthn_assertion(
+        key,
+        &payload.client_data_json,
+        &payload.authenticator_data,
+        &payload.signature,
+        expected_challenge,
+        &rp_id,
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    key.sign_count = new_count;
+    let admin_snapshot = admin.clone();
+    let ttl = cfg.admin_security.session_ttl_hours;
+    apply_and_persist(&ctx, cfg).await?;
+
+    let token = ctx
+        .jwt_signer
+        .issue_token(&admin_snapshot, ttl)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "token": token,
+        "user": { "id": admin_snapshot.id, "name": admin_snapshot.name, "email": admin_snapshot.email }
     })))
 }
 
@@ -3234,6 +3627,9 @@ async fn me(
         "name": admin.name,
         "email": admin.email,
         "allowed_ips": admin.allowed_ips,
+        "totp_enabled": admin.totp_enabled,
+        "webauthn_keys": admin.webauthn_keys.len(),
+        "two_fa_emergency_disabled": is_2fa_emergency_disabled_for(&admin.email),
     })))
 }
 
@@ -3254,6 +3650,8 @@ async fn list_admins(
                 "email": u.email,
                 "enabled": u.enabled,
                 "allowed_ips": u.allowed_ips,
+                "totp_enabled": u.totp_enabled,
+                "webauthn_keys": u.webauthn_keys.len(),
             })
         })
         .collect();
@@ -3287,18 +3685,17 @@ async fn upsert_admin(
         }
     }
 
-    let existing_hash = cfg
-        .admins
-        .iter()
-        .find(|u| u.id == payload.id)
-        .map(|u| u.password_hash.clone());
+    let existing_admin = cfg.admins.iter().find(|u| u.id == payload.id).cloned();
 
     let password_hash = match payload.password {
         Some(ref pwd) if pwd.len() >= 8 => {
             hash_password(pwd).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         }
         Some(_) => return Err((StatusCode::BAD_REQUEST, "Passwort zu kurz (min. 8 Zeichen)".into())),
-        None => existing_hash.ok_or((StatusCode::BAD_REQUEST, "Passwort für neues Admin-Konto erforderlich".into()))?,
+        None => existing_admin
+            .as_ref()
+            .map(|u| u.password_hash.clone())
+            .ok_or((StatusCode::BAD_REQUEST, "Passwort für neues Admin-Konto erforderlich".into()))?,
     };
 
     let next_admin = AdminUser {
@@ -3308,6 +3705,9 @@ async fn upsert_admin(
         enabled: payload.enabled,
         password_hash,
         allowed_ips: payload.allowed_ips,
+        totp_enabled: existing_admin.as_ref().map(|u| u.totp_enabled).unwrap_or(false),
+        totp_secret_env: existing_admin.as_ref().and_then(|u| u.totp_secret_env.clone()),
+        webauthn_keys: existing_admin.map(|u| u.webauthn_keys).unwrap_or_default(),
     };
 
     if let Some(existing) = cfg.admins.iter_mut().find(|u| u.id == payload.id) {
@@ -3615,7 +4015,7 @@ FerroProxy ist eine extrem schlanke, speichersichere Alternative zum Nginx Proxy
 - **Minimales Rust-Binary**: \`opt-level = "z"\`, \`lto = "fat"\`, \`panic = "abort"\`, \`strip = "symbols"\`, keine \`features = ["full"]\`-Wildcards, kein \`clap\`/\`chrono\`-Ballast.
 - **\`FROM scratch\` Docker-Image (~6–9 MB)**: Statisch verlinktes musl-Binary ohne Shell oder OS-Pakete, Read-Only Root-Dateisystem, \`cap_drop: [ALL]\`, \`mem_limit: 64m\` und nativer \`--healthcheck\`-Flag.
 - **Zero-Copy GeoIP-Blocker** (\`src/geoip.rs\`): Lock-freie, lokale Länder- & ASN-Sperre über \`maxminddb\` mit **Memory-Mapping (\`mmap\`)** (~0 KB Heap-RAM für 8–15 MB \`.mmdb\`-Dateien), globaler Blocklist/Allowlist, Pro-Host-Ausnahmen und Anti-Spoofing.
-- **Admin-Anmeldung ohne Rollen-Overhead** (\`src/auth.rs\`): Ein oder mehrere gleichberechtigte Admin-Konten mit Argon2id-Hashing, JWT-Bearer-Tokens und globaler + kontospezifischer IP-CIDR-Kontrolle.
+- **Admin-Anmeldung mit 2FA (App & USB-Key)** (\`src/auth.rs\`): Ein oder mehrere gleichberechtigte Admin-Konten mit Argon2id-Hashing, JWT-Bearer-Tokens, **RFC-6238 TOTP (Authenticator-App)**, **FIDO2 / WebAuthn USB-Sicherheitsschlüsseln (ES256 über \`ring\`, 0 extra Crates)** und globaler + kontospezifischer IP-CIDR-Kontrolle.
 - **Zugriffslisten inkl. SSO** (\`src/access.rs\`): IPv4/IPv6-CIDR Allow/Deny, **Basic Auth (Argon2id)**, **SSO Forward Auth** (Authelia, Authentik, oauth2-proxy) und **OpenID Connect (OIDC)** mit Anti-Header-Spoofing.
 - **CrowdSec LAPI Bouncer & AppSec WAF** (\`src/crowdsec.rs\`): Nativer Bouncer mit Stream-Modus (0-ms \`DashMap\`-Cache) oder Live-Modus sowie Kopplung von \`captcha\` an den lokalen PoW-Schutz.
 - **Anubis-ähnlicher PoW-Bot-Schutz** (\`src/pow.rs\`): Stateless SHA-256 Proof-of-Work gegen KI-Scraper und Headless-Bots pro Host.
@@ -3641,6 +4041,20 @@ curl -X POST http://127.0.0.1:81/api/v1/auth/bootstrap \\
   -H "Content-Type: application/json" \\
   -d '{"name":"Admin","email":"admin@example.de","password":"SicheresPasswort2026!"}'
 \`\`\`
+
+## 2FA-Notfall-Wiederherstellung (Linux-Konsole)
+
+Falls Smartphone (Authenticator-App) und USB-Sicherheitsschlüssel verloren gehen, kann die 2FA temporär per Umgebungsvariable abgeschaltet werden (Passwort- und IP-Allowlist-Prüfung bleiben aktiv):
+
+\`\`\`bash
+# Global für alle Admins:
+FERROPROXY_DISABLE_2FA=true ./target/release/ferroproxy --config ./ferroproxy.toml
+
+# Oder gezielt nur für ein einzelnes Admin-Konto:
+FERROPROXY_DISABLE_2FA=true FERROPROXY_DISABLE_2FA_EMAIL="admin@example.de" ./target/release/ferroproxy --config ./ferroproxy.toml
+\`\`\`
+
+Nach der Anmeldung in der Web-Konsole die verlorene 2FA-Methode neu einrichten, danach \`FERROPROXY_DISABLE_2FA\` unbedingt wieder entfernen und den Dienst neu starten.
 `;
 
 export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
@@ -3648,13 +4062,13 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'ferroproxy.toml',
       language: 'toml',
-      description: 'Live synchronisierte TOML-Konfiguration inklusive [admin_security], [crowdsec], [geoip], [[admins]], [[access_lists]] (Basic Auth & SSO), PoW-Bot-Schutz und allen Routen.',
+      description: 'Live synchronisierte TOML-Konfiguration inklusive [admin_security], 2FA (TOTP-Env & FIDO2 USB-Keys), [crowdsec], [geoip], [[admins]], [[access_lists]] und allen Routen.',
       content: generateFerroProxyToml(state),
     },
     {
       path: 'Cargo.toml',
       language: 'toml',
-      description: 'Minimalistisches Cargo-Manifest ohne chrono/clap oder full-Features — getrimmt auf opt-level="z", lto="fat", panic="abort" und mmap-GeoIP.',
+      description: 'Minimalistisches Cargo-Manifest ohne chrono/clap oder full-Features — nutzt ring (bereits via rustls) für TOTP & WebAuthn ES256 ohne Zusatz-Ballast.',
       content: CARGO_TOML,
     },
     {
@@ -3666,7 +4080,7 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'src/auth.rs',
       language: 'rust',
-      description: 'Admin-Anmeldung (Argon2id + JWT HS256), std::time Unix-Timestamps sowie globale & kontospezifische IP-CIDR-Prüfung.',
+      description: 'Admin-Anmeldung (Argon2id + JWT HS256), RFC-6238 TOTP & FIDO2/WebAuthn ES256 Verifizierung (via ring) sowie globale & kontospezifische IP-CIDR-Prüfung.',
       content: SRC_AUTH_RS,
     },
     {
@@ -3696,7 +4110,7 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'src/api.rs',
       language: 'rust',
-      description: 'Gesicherte Axum REST Admin-API mit /auth/bootstrap, /auth/login, /users (Admin-Konten) und /admin-security.',
+      description: 'Gesicherte Axum REST Admin-API mit /auth/bootstrap, /auth/login, /auth/2fa/verify-totp, /auth/2fa/verify-webauthn, /users und /admin-security.',
       content: SRC_API_RS,
     },
     {

@@ -9,6 +9,7 @@ export const INITIAL_PROXY_STATE: ProxyState = {
     allowedCidrs: ['127.0.0.1/32', '::1/128', '10.8.0.0/24', '192.168.0.0/16'],
     sessionTtlHours: 12,
     allowedOrigins: ['https://proxy.meinedomain.de'],
+    require2fa: false,
   },
   crowdsec: {
     enabled: true,
