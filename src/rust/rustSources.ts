@@ -4448,8 +4448,8 @@ jobs:
           sbom: \${{ github.event_name != 'pull_request' }}
           provenance: \${{ github.event_name != 'pull_request' && 'mode=max' || 'false' }}
 
-      - name: Build-Provenance Attestation erstellen
-        if: github.event_name != 'pull_request'
+      - name: Build-Provenance Attestation erstellen (nur für öffentliche Repos)
+        if: github.event_name != 'pull_request' && github.event.repository.private == false
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: \${{ env.REGISTRY }}/\${{ env.IMAGE_NAME }}
