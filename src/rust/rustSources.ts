@@ -4355,6 +4355,108 @@ data
 *.zip
 `;
 
+const GITHUB_WORKFLOW_DOCKER_YML = `name: Build & Publish FerroProxy Docker Image (Alpine 3.24)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Ziel-Architekturen für den Multi-Arch-Build'
+        required: false
+        default: 'linux/amd64,linux/arm64'
+        type: choice
+        options:
+          - 'linux/amd64,linux/arm64'
+          - 'linux/amd64'
+          - 'linux/arm64'
+
+concurrency:
+  group: docker-\${{ github.workflow }}-\${{ github.ref }}
+  cancel-in-progress: \${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-publish:
+    name: Docker Build & Push (GHCR)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Image-Namen normalisieren (Kleinschreibung)
+        run: |
+          IMAGE_NAME="$(echo "\${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_NAME=\${IMAGE_NAME}" >> "\${GITHUB_ENV}"
+
+      - name: QEMU für Multi-Arch-Builds einrichten
+        uses: docker/setup-qemu-action@v3
+
+      - name: Docker Buildx einrichten
+        uses: docker/setup-buildx-action@v3
+
+      - name: Bei GitHub Container Registry (GHCR) anmelden
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: \${{ env.REGISTRY }}
+          username: \${{ github.actor }}
+          password: \${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker Tags & OCI-Labels erzeugen
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: \${{ env.REGISTRY }}/\${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=alpine3.24,enable={{is_default_branch}}
+
+      - name: All-in-One Container (Alpine 3.24) bauen & veröffentlichen
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: \${{ inputs.platforms || (github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64') }}
+          push: \${{ github.event_name != 'pull_request' }}
+          tags: \${{ steps.meta.outputs.tags }}
+          labels: \${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          sbom: \${{ github.event_name != 'pull_request' }}
+          provenance: \${{ github.event_name != 'pull_request' && 'mode=max' || 'false' }}
+
+      - name: Build-Provenance Attestation erstellen
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: \${{ env.REGISTRY }}/\${{ env.IMAGE_NAME }}
+          subject-digest: \${{ steps.build.outputs.digest }}
+          push-to-registry: true
+`;
+
 const README_MD = `# FerroProxy — Leichtgewichtiger Reverse Proxy Manager in Rust
 
 FerroProxy ist eine extrem schlanke, speichersichere Alternative zum Nginx Proxy Manager — geschrieben in nativem asynchronem Rust (\`tokio\`, \`hyper\`, \`axum\`, \`rustls\`, \`argon2\`, \`jsonwebtoken\`), ausgeliefert als gehärteter **All-in-One Docker-Container auf Alpine 3.24 Basis**.
@@ -4518,6 +4620,12 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
       language: 'yaml',
       description: 'Gehärtete All-in-One Alpine 3.24 Docker-Compose-Datei (Non-Root 10001, read_only, mem_limit: 96m, cap_drop: ALL, nativer Healthcheck).',
       content: generateDockerComposeYaml(state),
+    },
+    {
+      path: '.github/workflows/docker-publish.yml',
+      language: 'yaml',
+      description: 'GitHub Actions Workflow für automatische Multi-Arch-Builds (amd64/arm64) auf Alpine 3.24 mit Push in die GitHub Container Registry (GHCR), SBOM & Attestation.',
+      content: GITHUB_WORKFLOW_DOCKER_YML,
     },
     {
       path: 'README.md',
