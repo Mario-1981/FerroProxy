@@ -365,11 +365,15 @@ export function generateDockerComposeYaml(state: ProxyState): string {
 
   return `services:
   ferroproxy:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ferroproxy:alpine3.24
     container_name: ferroproxy
     restart: unless-stopped
+    user: "10001:10001"
     read_only: true
-    mem_limit: 64m
+    mem_limit: 96m
     cap_drop:
       - ALL
     cap_add:
@@ -379,14 +383,17 @@ export function generateDockerComposeYaml(state: ProxyState): string {
     ports:
 ${portLines.join('\n')}
     volumes:
-      - ./ferroproxy.toml:/app/ferroproxy.toml
+      - ./data/config:/data/config
+      - ./ferroproxy.toml:/data/config/ferroproxy.toml
       - ./data/certs:/data/certs${geoipVolumeLine}
     tmpfs:
       - /tmp:size=8m
     environment:
+      - TZ=Europe/Berlin
+      - FERROPROXY_CONFIG=/data/config/ferroproxy.toml
 ${envLines.join('\n')}
     healthcheck:
-      test: ["/ferroproxy", "--healthcheck", "127.0.0.1:${state.adminPort}"]
+      test: ["/usr/local/bin/ferroproxy", "--healthcheck", "127.0.0.1:${state.adminPort}"]
       interval: 30s
       timeout: 3s
       retries: 3

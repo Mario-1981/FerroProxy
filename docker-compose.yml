@@ -1,0 +1,33 @@
+services:
+  ferroproxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ferroproxy-aio:alpine3.24
+    container_name: ferroproxy
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 192m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
+    volumes:
+      - ./data:/data
+    tmpfs:
+      - /tmp:size=16m
+    environment:
+      - NODE_ENV=production
+      - PORT=${PORT:-3000}
+      - TZ=${TZ:-Europe/Berlin}
+      - FERROPROXY_JWT_SECRET=${FERROPROXY_JWT_SECRET:?Bitte FERROPROXY_JWT_SECRET setzen (z. B. openssl rand -hex 32)}
+      # Optional: Admin-Zugangsdaten fest vorgeben (leer = Erst-Setup über Web-UI)
+      - FERROPROXY_ADMIN_EMAIL=${FERROPROXY_ADMIN_EMAIL:-}
+      - FERROPROXY_ADMIN_PASSWORD=${FERROPROXY_ADMIN_PASSWORD:-}
+      # Notfall-Wiederherstellung (nach 2FA-Reset unbedingt wieder auf false setzen):
+      - FERROPROXY_DISABLE_2FA=${FERROPROXY_DISABLE_2FA:-false}
+      - FERROPROXY_DISABLE_2FA_EMAIL=${FERROPROXY_DISABLE_2FA_EMAIL:-}

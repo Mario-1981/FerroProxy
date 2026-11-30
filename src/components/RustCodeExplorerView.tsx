@@ -48,7 +48,7 @@ export const RustCodeExplorerView: React.FC<RustCodeExplorerViewProps> = ({
             Leichtgewichtiges Rust-Projekt mit minimalen Cargo-Features (<code className="font-mono">opt-level="z"</code>,{' '}
             <code className="font-mono">lto="fat"</code>, <code className="font-mono">panic="abort"</code>),{' '}
             Zero-Copy <code className="font-mono">mmap</code>-GeoIP,{' '}
-            <code className="font-mono">FROM scratch</code>-Dockerfile (~6–9 MB) und live aktualisierter{' '}
+            All-in-One <code className="font-mono">alpine:3.24</code>-Dockerfile (non-root, <code className="font-mono">tini</code>, <code className="font-mono">cap_net_bind_service</code>) und live aktualisierter{' '}
             <code className="font-mono">ferroproxy.toml</code>.
           </p>
         </div>

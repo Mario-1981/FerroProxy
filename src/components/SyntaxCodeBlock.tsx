@@ -2,7 +2,7 @@ import React, { useMemo } from 'react';
 
 interface SyntaxCodeBlockProps {
   code: string;
-  language: 'rust' | 'toml' | 'dockerfile' | 'yaml' | 'markdown';
+  language: 'rust' | 'toml' | 'dockerfile' | 'yaml' | 'markdown' | 'shell';
 }
 
 const RUST_KEYWORDS = new Set([

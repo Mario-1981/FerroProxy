@@ -1,0 +1,80 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# FerroProxy — All-in-One Docker Container (Alpine Linux 3.24)
+# Enthält: React Admin Web-UI + Express Admin-API + Live /.well-known/* Responder
+#          + Rust Cargo-Projekt- & TOML/Compose-Generator in einem gehärteten Image
+# =============================================================================
+
+# --- Stage 1: Frontend (Vite) & Server-Bundle (esbuild) auf Alpine 3.24 ---
+FROM alpine:3.24 AS builder
+
+RUN apk add --no-cache nodejs npm
+
+WORKDIR /build
+
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+
+COPY index.html tsconfig.json vite.config.ts server.ts ./
+COPY src ./src
+
+# React SPA bauen & server.ts in einzelnes ESM-Bundle ohne Dev-Abhängigkeiten kompilieren
+RUN npm run build \
+ && npx esbuild server.ts \
+      --bundle \
+      --platform=node \
+      --format=esm \
+      --packages=external \
+      --outfile=/build/server.mjs
+
+# --- Stage 2: Minimale Produktions-Abhängigkeiten auf Alpine 3.24 ---
+FROM alpine:3.24 AS prod-deps
+
+RUN apk add --no-cache nodejs npm
+
+WORKDIR /prod
+RUN printf '{"name":"ferroproxy-runtime","private":true,"type":"module"}\n' > package.json \
+ && npm install --omit=dev --no-audit --no-fund express@^4.21.2 qrcode@^1.5.4 dotenv@^17.2.3
+
+# --- Stage 3: Gehärtetes All-in-One Alpine 3.24 Laufzeit-Image ---
+FROM alpine:3.24 AS runtime
+
+LABEL org.opencontainers.image.title="FerroProxy All-in-One" \
+      org.opencontainers.image.description="Leichtgewichtiger Reverse Proxy Manager (Web-UI, Admin-API, 2FA, .well-known & Rust-Export) auf Alpine 3.24" \
+      org.opencontainers.image.base.name="alpine:3.24"
+
+RUN apk add --no-cache \
+      nodejs \
+      ca-certificates \
+      tzdata \
+      tini \
+      libcap \
+ && addgroup -g 10001 -S ferroproxy \
+ && adduser -u 10001 -S -G ferroproxy -H -s /sbin/nologin ferroproxy \
+ && setcap 'cap_net_bind_service=+ep' /usr/bin/node \
+ && mkdir -p /app /data/config /data/certs /data/geoip /data/well-known \
+ && chown -R 10001:10001 /app /data
+
+WORKDIR /app
+
+COPY --from=prod-deps --chown=10001:10001 /prod/package.json ./package.json
+COPY --from=prod-deps --chown=10001:10001 /prod/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /build/dist ./dist
+COPY --from=builder --chown=10001:10001 /build/server.mjs ./server.mjs
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    TZ=Europe/Berlin \
+    FERROPROXY_DATA_DIR=/data
+
+EXPOSE 3000
+VOLUME ["/data"]
+
+USER 10001:10001
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+  CMD node -e "const p=process.env.PORT||3000;fetch('http://127.0.0.1:'+p+'/api/v1/auth/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["node", "/app/server.mjs"]

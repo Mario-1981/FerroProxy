@@ -3,7 +3,7 @@ import { generateDockerComposeYaml, generateFerroProxyToml } from '../utils/toml
 
 export interface RustProjectFile {
   path: string;
-  language: 'toml' | 'rust' | 'dockerfile' | 'yaml' | 'markdown';
+  language: 'toml' | 'rust' | 'dockerfile' | 'yaml' | 'markdown' | 'shell';
   description: string;
   content: string;
 }
@@ -4257,9 +4257,16 @@ async fn apply_and_persist(
 }
 `;
 
-const DOCKERFILE = `# Multi-Stage Build für ein extrem schlankes, statisch verlinktes Binary (~6-9 MB FROM scratch)
-FROM rust:1.85-alpine AS builder
-RUN apk add --no-cache musl-dev ca-certificates
+const DOCKERFILE = `# syntax=docker/dockerfile:1
+# =============================================================================
+# FerroProxy — All-in-One Rust Proxy Container auf Alpine Linux 3.24
+# Multi-Stage Build: Kompiliert natives Rust-Binary auf alpine:3.24 und liefert
+# ein gehärtetes Non-Root All-in-One Laufzeit-Image mit tini & cap_net_bind_service.
+# =============================================================================
+
+FROM alpine:3.24 AS builder
+
+RUN apk add --no-cache rust cargo musl-dev ca-certificates
 WORKDIR /build
 
 COPY Cargo.toml ./
@@ -4267,28 +4274,96 @@ COPY src ./src
 ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN cargo build --release
 
-# Minimales Laufzeit-Image ohne Shell, OS-Pakete oder Angriffsfläche
-FROM scratch
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /build/target/release/ferroproxy /ferroproxy
-COPY ferroproxy.toml /app/ferroproxy.toml
+# --- Gehärtetes All-in-One Laufzeit-Image auf Alpine 3.24 ---
+FROM alpine:3.24 AS runtime
 
-WORKDIR /app
+LABEL org.opencontainers.image.title="FerroProxy All-in-One (Rust)" \\
+      org.opencontainers.image.description="Leichtgewichtiger Reverse Proxy Manager (HTTP/HTTPS, .well-known, GeoIP, CrowdSec, Anubis PoW, 2FA) auf Alpine 3.24" \\
+      org.opencontainers.image.base.name="alpine:3.24"
+
+RUN apk add --no-cache \\
+      ca-certificates \\
+      tzdata \\
+      tini \\
+      libcap \\
+ && addgroup -g 10001 -S ferroproxy \\
+ && adduser -u 10001 -S -G ferroproxy -H -s /sbin/nologin ferroproxy \\
+ && mkdir -p /etc/ferroproxy /data/config /data/certs /data/geoip \\
+ && chown -R 10001:10001 /data
+
+COPY --from=builder --chmod=0755 /build/target/release/ferroproxy /usr/local/bin/ferroproxy
+COPY --chmod=0644 ferroproxy.toml /etc/ferroproxy/ferroproxy.default.toml
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+
+# Privilegierte Ports (:80 / :443 / :81) sicher ohne Root-Rechte binden
+RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/ferroproxy
+
+ENV TZ=Europe/Berlin \\
+    FERROPROXY_CONFIG=/data/config/ferroproxy.toml \\
+    RUST_LOG=ferroproxy=info,tower_http=info
+
+WORKDIR /data
 EXPOSE 80 443 81
+VOLUME ["/data"]
+
+USER 10001:10001
+
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\
-  CMD ["/ferroproxy", "--healthcheck", "127.0.0.1:81"]
-ENTRYPOINT ["/ferroproxy"]
-CMD ["--config", "/app/ferroproxy.toml"]
+  CMD ["/usr/local/bin/ferroproxy", "--healthcheck", "127.0.0.1:81"]
+
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD []
+`;
+
+const DOCKER_ENTRYPOINT_SH = `#!/bin/sh
+set -eu
+
+CONFIG_PATH="\${FERROPROXY_CONFIG:-/data/config/ferroproxy.toml}"
+DEFAULT_CONFIG="/etc/ferroproxy/ferroproxy.default.toml"
+CONFIG_DIR="$(dirname "$CONFIG_PATH")"
+
+# Verzeichnisse und Standard-Konfiguration beim Erststart initialisieren (sofern beschreibbar)
+if [ -w "/data" ] 2>/dev/null; then
+  mkdir -p "$CONFIG_DIR" /data/certs /data/geoip
+fi
+
+if [ ! -f "$CONFIG_PATH" ] && [ -f "$DEFAULT_CONFIG" ] && [ -w "$CONFIG_DIR" ] 2>/dev/null; then
+  cp "$DEFAULT_CONFIG" "$CONFIG_PATH"
+  echo "[FerroProxy] Erststart: Standard-Konfiguration nach $CONFIG_PATH kopiert."
+fi
+
+if [ ! -f "$CONFIG_PATH" ]; then
+  echo "[FerroProxy] Hinweis: Nutze schreibgeschützte Standard-Konfiguration ($DEFAULT_CONFIG)."
+  CONFIG_PATH="$DEFAULT_CONFIG"
+fi
+
+case "\${FERROPROXY_DISABLE_2FA:-false}" in
+  true|TRUE|1|yes|YES)
+    echo "[SICHERHEITSHINWEIS] FERROPROXY_DISABLE_2FA ist aktiv — nach 2FA-Wiederherstellung unbedingt deaktivieren!" >&2
+    ;;
+esac
+
+exec /usr/local/bin/ferroproxy --config "$CONFIG_PATH" "$@"
+`;
+
+const DOCKERIGNORE = `target
+data
+.git
+.env
+.env.*
+*.log
+*.zip
 `;
 
 const README_MD = `# FerroProxy — Leichtgewichtiger Reverse Proxy Manager in Rust
 
-FerroProxy ist eine extrem schlanke, speichersichere Alternative zum Nginx Proxy Manager — geschrieben in nativem asynchronem Rust (\`tokio\`, \`hyper\`, \`axum\`, \`rustls\`, \`argon2\`, \`jsonwebtoken\`), optimiert für minimalen RAM-Verbrauch und ein ~6–9 MB \`FROM scratch\`-Container-Image.
+FerroProxy ist eine extrem schlanke, speichersichere Alternative zum Nginx Proxy Manager — geschrieben in nativem asynchronem Rust (\`tokio\`, \`hyper\`, \`axum\`, \`rustls\`, \`argon2\`, \`jsonwebtoken\`), ausgeliefert als gehärteter **All-in-One Docker-Container auf Alpine 3.24 Basis**.
 
 ## Funktionen & Leichtgewichts-Architektur
 
 - **Minimales Rust-Binary**: \`opt-level = "z"\`, \`lto = "fat"\`, \`panic = "abort"\`, \`strip = "symbols"\`, keine \`features = ["full"]\`-Wildcards, kein \`clap\`/\`chrono\`-Ballast.
-- **\`FROM scratch\` Docker-Image (~6–9 MB)**: Statisch verlinktes musl-Binary ohne Shell oder OS-Pakete, Read-Only Root-Dateisystem, \`cap_drop: [ALL]\`, \`mem_limit: 64m\` und nativer \`--healthcheck\`-Flag.
+- **All-in-One \`alpine:3.24\` Docker-Image**: Multi-Stage-Build komplett auf \`alpine:3.24\`, Non-Root-Benutzer (\`10001:10001\`), \`cap_net_bind_service\` für Ports 80/443 ohne Root, \`tini\` Signal-Handling, Read-Only Root-Dateisystem, \`mem_limit: 96m\` und nativer \`--healthcheck\`-Flag.
+- **Custom \`.well-known\` (RFC 8615)**: Globale oder Domain-spezifische \`/.well-known/*\`-Einträge (statische Antworten oder Weiterleitungen) inkl. CORS und Cache-Control direkt aus Rust.
 - **Zero-Copy GeoIP-Blocker** (\`src/geoip.rs\`): Lock-freie, lokale Länder- & ASN-Sperre über \`maxminddb\` mit **Memory-Mapping (\`mmap\`)** (~0 KB Heap-RAM für 8–15 MB \`.mmdb\`-Dateien), globaler Blocklist/Allowlist, Pro-Host-Ausnahmen und Anti-Spoofing.
 - **Admin-Anmeldung mit 2FA (App & USB-Key)** (\`src/auth.rs\`): Ein oder mehrere gleichberechtigte Admin-Konten mit Argon2id-Hashing, JWT-Bearer-Tokens, **RFC-6238 TOTP (Authenticator-App)**, **FIDO2 / WebAuthn USB-Sicherheitsschlüsseln (ES256 über \`ring\`, 0 extra Crates)** und globaler + kontospezifischer IP-CIDR-Kontrolle.
 - **Zugriffslisten inkl. SSO** (\`src/access.rs\`): IPv4/IPv6-CIDR Allow/Deny, **Basic Auth (Argon2id)**, **SSO Forward Auth** (Authelia, Authentik, oauth2-proxy) und **OpenID Connect (OIDC)** mit Anti-Header-Spoofing.
@@ -4297,7 +4372,15 @@ FerroProxy ist eine extrem schlanke, speichersichere Alternative zum Nginx Proxy
 - **HTTP/1.1, HTTP/2 & WebSockets** (\`src/proxy.rs\`) mit \`TCP_NODELAY\`, begrenzten Upstream-Connection-Pools, Custom Locations, Force SSL, HSTS und Exploit-Filter.
 - **Dynamisches TLS / SNI** (\`src/tls.rs\`) über \`rustls\` (ring) & **Layer-4 TCP/UDP-Streams** (\`src/stream.rs\`).
 
-## Schnellstart mit Cargo
+## Schnellstart mit Docker (Alpine 3.24 All-in-One)
+
+\`\`\`bash
+export FERROPROXY_JWT_SECRET="$(openssl rand -hex 32)"
+docker compose up -d --build
+curl http://127.0.0.1:81/api/v1/health
+\`\`\`
+
+## Schnellstart lokal mit Cargo
 
 \`\`\`bash
 export FERROPROXY_JWT_SECRET="$(openssl rand -hex 32)"
@@ -4337,7 +4420,7 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'ferroproxy.toml',
       language: 'toml',
-      description: 'Live synchronisierte TOML-Konfiguration inklusive [admin_security], 2FA (TOTP-Env & FIDO2 USB-Keys), [crowdsec], [geoip], [[admins]], [[access_lists]] und allen Routen.',
+      description: 'Live synchronisierte TOML-Konfiguration inklusive [admin_security], 2FA (TOTP-Env & FIDO2 USB-Keys), [crowdsec], [geoip], [[well_known]], [[admins]], [[access_lists]] und allen Routen.',
       content: generateFerroProxyToml(state),
     },
     {
@@ -4349,7 +4432,7 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'src/main.rs',
       language: 'rust',
-      description: 'Einstiegspunkt mit Zero-Dependency CLI, nativem --healthcheck für FROM scratch, TCP_NODELAY, HTTP (:80), HTTPS (:443) und Admin-API (:81).',
+      description: 'Einstiegspunkt mit Zero-Dependency CLI, nativem --healthcheck, TCP_NODELAY, HTTP (:80), HTTPS (:443) und Admin-API (:81).',
       content: SRC_MAIN_RS,
     },
     {
@@ -4385,19 +4468,19 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'src/api.rs',
       language: 'rust',
-      description: 'Gesicherte Axum REST Admin-API mit /auth/bootstrap, /auth/login, /auth/2fa/verify-totp, /auth/2fa/verify-webauthn, /users und /admin-security.',
+      description: 'Gesicherte Axum REST Admin-API mit /auth/bootstrap, /auth/login, /auth/2fa/*, /well-known, /users und /admin-security.',
       content: SRC_API_RS,
     },
     {
       path: 'src/config.rs',
       language: 'rust',
-      description: 'Typisierte Serde/TOML-Datenstrukturen für AdminSecurity, CrowdSecConfig, GeoIpConfig, Admin-Konten, Zugriffslisten, PoW, Hosts und Streams.',
+      description: 'Typisierte Serde/TOML-Datenstrukturen für AdminSecurity, CrowdSecConfig, GeoIpConfig, WellKnownEntry, Admin-Konten, Zugriffslisten, PoW, Hosts und Streams.',
       content: SRC_CONFIG_RS,
     },
     {
       path: 'src/proxy.rs',
       language: 'rust',
-      description: 'HTTP/HTTPS Reverse-Proxy-Engine mit begrenzten Connection-Pools, TCP_NODELAY, GeoIP, CrowdSec, Anubis PoW, SSO, Force SSL und WebSockets.',
+      description: 'HTTP/HTTPS Reverse-Proxy-Engine mit Custom .well-known (RFC 8615), Connection-Pools, TCP_NODELAY, GeoIP, CrowdSec, Anubis PoW, SSO, Force SSL und WebSockets.',
       content: SRC_PROXY_RS,
     },
     {
@@ -4415,19 +4498,31 @@ export function buildRustProjectFiles(state: ProxyState): RustProjectFile[] {
     {
       path: 'Dockerfile',
       language: 'dockerfile',
-      description: 'Multi-Stage Static-musl Build in ein ~6–9 MB FROM scratch-Image mit nativem --healthcheck ohne Shell oder OS-Pakete.',
+      description: 'All-in-One Multi-Stage-Build komplett auf alpine:3.24 mit Non-Root-Benutzer (10001), tini, cap_net_bind_service und nativem --healthcheck.',
       content: DOCKERFILE,
+    },
+    {
+      path: 'docker-entrypoint.sh',
+      language: 'shell',
+      description: 'Alpine POSIX Entrypoint-Skript: Initialisiert /data/config/ferroproxy.toml beim Erststart und startet den Proxy sauber unter tini.',
+      content: DOCKER_ENTRYPOINT_SH,
+    },
+    {
+      path: '.dockerignore',
+      language: 'dockerfile',
+      description: 'Schließt Build-Artefakte (target/, data/, .env) für schnelle, saubere Docker-Builds aus.',
+      content: DOCKERIGNORE,
     },
     {
       path: 'docker-compose.yml',
       language: 'yaml',
-      description: 'Gehärtete Docker-Compose-Datei (read_only, mem_limit: 64m, cap_drop: ALL, nativer Healthcheck) inklusive optionalem CrowdSec-Container.',
+      description: 'Gehärtete All-in-One Alpine 3.24 Docker-Compose-Datei (Non-Root 10001, read_only, mem_limit: 96m, cap_drop: ALL, nativer Healthcheck).',
       content: generateDockerComposeYaml(state),
     },
     {
       path: 'README.md',
       language: 'markdown',
-      description: 'Anleitung für Cargo-Build, FROM scratch Docker-Deployment, Ersteinrichtung (/auth/bootstrap) und Sicherheits-Parameter.',
+      description: 'Anleitung für Alpine 3.24 All-in-One Docker-Deployment, Cargo-Build, Ersteinrichtung (/auth/bootstrap) und Sicherheits-Parameter.',
       content: README_MD,
     },
   ];
