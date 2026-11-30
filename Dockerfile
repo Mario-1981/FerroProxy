@@ -5,15 +5,15 @@
 #          + Rust Cargo-Projekt- & TOML/Compose-Generator in einem gehärteten Image
 # =============================================================================
 
-# --- Stage 1: Frontend (Vite) & Server-Bundle (esbuild) auf Alpine 3.24 ---
-FROM alpine:3.24 AS builder
+# --- Stage 1: Frontend (Vite) & Server-Bundle (esbuild) nativ auf Host-Architektur (Alpine 3.24) ---
+FROM --platform=$BUILDPLATFORM alpine:3.24 AS builder
 
 RUN apk add --no-cache nodejs npm
 
 WORKDIR /build
 
 COPY package.json ./
-RUN npm install --no-audit --no-fund
+RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY index.html tsconfig.json vite.config.ts server.ts ./
 COPY src ./src
@@ -27,8 +27,8 @@ RUN npm run build \
       --packages=external \
       --outfile=/build/server.mjs
 
-# --- Stage 2: Minimale Produktions-Abhängigkeiten auf Alpine 3.24 ---
-FROM alpine:3.24 AS prod-deps
+# --- Stage 2: Minimale Produktions-Abhängigkeiten (reines JS) auf Host-Architektur ---
+FROM --platform=$BUILDPLATFORM alpine:3.24 AS prod-deps
 
 RUN apk add --no-cache nodejs npm
 
@@ -48,7 +48,7 @@ RUN apk add --no-cache \
       ca-certificates \
       tzdata \
       tini \
-      libcap \
+      libcap-setcap \
  && addgroup -g 10001 -S ferroproxy \
  && adduser -u 10001 -S -G ferroproxy -H -s /sbin/nologin ferroproxy \
  && setcap 'cap_net_bind_service=+ep' /usr/bin/node \

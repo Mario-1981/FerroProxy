@@ -4285,7 +4285,7 @@ RUN apk add --no-cache \\
       ca-certificates \\
       tzdata \\
       tini \\
-      libcap \\
+      libcap-setcap \\
  && addgroup -g 10001 -S ferroproxy \\
  && adduser -u 10001 -S -G ferroproxy -H -s /sbin/nologin ferroproxy \\
  && mkdir -p /etc/ferroproxy /data/config /data/certs /data/geoip \\
