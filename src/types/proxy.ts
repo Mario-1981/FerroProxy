@@ -230,6 +230,26 @@ export interface AccessList {
   createdAt: string;
 }
 
+export type WellKnownResponseMode = 'inline' | 'redirect';
+
+export interface WellKnownEntry {
+  id: string;
+  path: string; // Relativer Pfad unter /.well-known/, z. B. "security.txt" oder "matrix/server"
+  domains: string[]; // Leer = Global für alle Domains, sonst z. B. ["meinedomain.de"]
+  responseMode: WellKnownResponseMode;
+  contentType: string;
+  body: string;
+  redirectUrl: string;
+  redirectCode: RedirectCode;
+  corsEnabled: boolean;
+  cacheControlSecs: number;
+  bypassSecurity: boolean; // Vor Redirects, GeoIP, CrowdSec, Anubis PoW & Auth ausliefern
+  customHeaders: Record<string, string>;
+  description?: string;
+  enabled: boolean;
+  createdAt: string;
+}
+
 export interface AuditEntry {
   id: string;
   timestamp: string;
@@ -240,6 +260,7 @@ export interface AuditEntry {
     | 'Proxy-Host'
     | 'Weiterleitung'
     | 'Stream'
+    | 'Well-Known'
     | 'Zertifikat'
     | 'Zugriffsliste'
     | 'Benutzer'
@@ -261,6 +282,7 @@ export interface ProxyState {
   proxyHosts: ProxyHost[];
   redirectionHosts: RedirectionHost[];
   streams: StreamRule[];
+  wellKnownEntries: WellKnownEntry[];
   certificates: TlsCertificate[];
   accessLists: AccessList[];
   auditLog: AuditEntry[];
@@ -271,6 +293,7 @@ export type NavSection =
   | 'hosts'
   | 'redirections'
   | 'streams'
+  | 'well-known'
   | 'certificates'
   | 'access'
   | 'crowdsec'

@@ -15,6 +15,7 @@ import type {
   RedirectionHost,
   StreamRule,
   TlsCertificate,
+  WellKnownEntry,
 } from './types/proxy';
 
 // On-Demand Code-Splitting: sekundäre Ansichten & 120KB Rust-Quellcode-Bundle erst bei Bedarf laden
@@ -26,6 +27,9 @@ const RedirectionsView = lazy(() =>
 );
 const StreamsView = lazy(() =>
   import('./components/StreamsView').then((m) => ({ default: m.StreamsView }))
+);
+const WellKnownView = lazy(() =>
+  import('./components/WellKnownView').then((m) => ({ default: m.WellKnownView }))
 );
 const CertificatesView = lazy(() =>
   import('./components/CertificatesView').then((m) => ({ default: m.CertificatesView }))
@@ -56,6 +60,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   hosts: 'Proxy-Hosts',
   redirections: 'Weiterleitungen',
   streams: 'TCP/UDP-Streams',
+  'well-known': 'Custom .well-known',
   certificates: 'SSL-Zertifikate',
   access: 'Zugriffslisten',
   crowdsec: 'CrowdSec Bouncer',
@@ -269,6 +274,24 @@ export default function App() {
 
   const handleToggleStream = async (id: string) => {
     await apiRequest(`/api/v1/streams/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleSaveWellKnown = async (entry: WellKnownEntry): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/well-known', 'POST', entry);
+    if (res.ok) {
+      showToast(`/.well-known/${entry.path} gespeichert`);
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleDeleteWellKnown = async (id: string) => {
+    const res = await apiRequest(`/api/v1/well-known/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('.well-known-Eintrag gelöscht');
+  };
+
+  const handleToggleWellKnown = async (id: string) => {
+    await apiRequest(`/api/v1/well-known/${encodeURIComponent(id)}/toggle`, 'POST');
   };
 
   const handleSaveCertificate = async (cert: TlsCertificate) => {
@@ -498,6 +521,16 @@ export default function App() {
                 onSave={(s) => void handleSaveStream(s)}
                 onDelete={(id) => void handleDeleteStream(id)}
                 onToggle={(id) => void handleToggleStream(id)}
+              />
+            )}
+            {activeSection === 'well-known' && (
+              <WellKnownView
+                entries={state.wellKnownEntries || []}
+                proxyHosts={state.proxyHosts}
+                redirectionHosts={state.redirectionHosts}
+                onSave={handleSaveWellKnown}
+                onDelete={(id) => void handleDeleteWellKnown(id)}
+                onToggle={(id) => void handleToggleWellKnown(id)}
               />
             )}
             {activeSection === 'certificates' && (

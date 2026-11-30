@@ -21,6 +21,7 @@ import type {
   RedirectionHost,
   StreamRule,
   TlsCertificate,
+  WellKnownEntry,
 } from './src/types/proxy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -136,6 +137,95 @@ function isSafePemPath(val: string): boolean {
 
 function isValidPort(port: unknown): port is number {
   return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+const DISALLOWED_WELL_KNOWN_MIME = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+]);
+
+const FORBIDDEN_WELL_KNOWN_HEADERS = new Set([
+  'set-cookie',
+  'transfer-encoding',
+  'content-length',
+  'connection',
+  'host',
+  'upgrade',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'content-type',
+  'location',
+  'access-control-allow-credentials',
+  'x-content-type-options',
+]);
+
+function normalizeWellKnownPath(raw: string): string | null {
+  let s = String(raw || '').trim();
+  if (s.startsWith('/.well-known/')) s = s.slice('/.well-known/'.length);
+  else if (s.startsWith('.well-known/')) s = s.slice('.well-known/'.length);
+  s = s.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!s || s.length > 200) return null;
+  if (s.includes('..') || s.includes('//') || s.includes('\\') || /[\s?#\0]/.test(s)) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9._~/-]+$/.test(s)) return null;
+  const segments = s.split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) return null;
+  return s;
+}
+
+function isSafeWellKnownContentType(raw: string): boolean {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 120 || /[\r\n\0]/.test(trimmed)) return false;
+  if (!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:\s*;\s*charset=[A-Za-z0-9._-]+)?$/i.test(trimmed)) {
+    return false;
+  }
+  const baseType = trimmed.split(';')[0].trim().toLowerCase();
+  return !DISALLOWED_WELL_KNOWN_MIME.has(baseType);
+}
+
+function isSafeWellKnownRedirectUrl(raw: string): boolean {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 1024 || /[\r\n\0\s]/.test(trimmed)) return false;
+  if (trimmed.startsWith('/')) {
+    return !trimmed.startsWith('//');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeWellKnownHeaders(raw: unknown): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const k = String(key).trim();
+    const v = String(val ?? '').trim();
+    if (!k || k.length > 64 || !/^[A-Za-z0-9-]+$/.test(k)) continue;
+    if (FORBIDDEN_WELL_KNOWN_HEADERS.has(k.toLowerCase())) continue;
+    if (!v || v.length > 512 || /[\r\n\0]/.test(v)) continue;
+    result[k] = v;
+  }
+  return result;
+}
+
+function matchDomainPattern(pattern: string, host: string): boolean {
+  const p = pattern.trim().toLowerCase();
+  const h = host.trim().toLowerCase().split(':')[0];
+  if (!p || !h) return false;
+  if (p === h) return true;
+  if (p.startsWith('*.')) {
+    const suffix = p.slice(1);
+    return h.endsWith(suffix) && h.length > suffix.length;
+  }
+  return false;
 }
 
 function hashPasswordScrypt(password: string): PasswordRecord {
@@ -908,6 +998,69 @@ function buildApp(): express.Express {
     next();
   });
   app.use(express.json({ limit: '512kb' }));
+
+  // Live /.well-known/* Responder (RFC 8615) — liefert aktive Einträge direkt über Express aus
+  app.use('/.well-known', (req: Request, res: Response, next: NextFunction) => {
+    const normalized = normalizeWellKnownPath(req.path);
+    if (!normalized) {
+      next();
+      return;
+    }
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase()
+      .split(':')[0];
+
+    const candidates = (state.wellKnownEntries || []).filter(
+      (e) => e.enabled && e.path === normalized
+    );
+    const matched =
+      candidates.find((e) => e.domains.length > 0 && e.domains.some((d) => matchDomainPattern(d, hostHeader))) ||
+      candidates.find((e) => e.domains.length === 0);
+
+    if (!matched) {
+      res.status(404).type('text/plain; charset=utf-8').send('404 Not Found');
+      return;
+    }
+
+    if (matched.corsEnabled) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).setHeader('Allow', matched.corsEnabled ? 'GET, HEAD, OPTIONS' : 'GET, HEAD').end();
+      return;
+    }
+
+    res.setHeader(
+      'Cache-Control',
+      matched.cacheControlSecs > 0 ? `public, max-age=${matched.cacheControlSecs}` : 'no-cache'
+    );
+    for (const [hk, hv] of Object.entries(matched.customHeaders || {})) {
+      if (!FORBIDDEN_WELL_KNOWN_HEADERS.has(hk.toLowerCase())) {
+        res.setHeader(hk, hv);
+      }
+    }
+
+    if (matched.responseMode === 'redirect') {
+      res.redirect(matched.redirectCode || 302, matched.redirectUrl);
+      return;
+    }
+
+    res.status(200).setHeader('Content-Type', matched.contentType || 'text/plain; charset=utf-8');
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.send(matched.body);
+  });
 
   app.get('/api/v1/auth/status', (req: Request, res: Response) => {
     res.json({
@@ -1881,6 +2034,138 @@ function buildApp(): express.Express {
 
   app.delete('/api/v1/streams/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     state.streams = state.streams.filter((s) => s.id !== req.params.id);
+    res.json(state);
+  });
+
+  app.post('/api/v1/well-known', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const item = req.body as Partial<WellKnownEntry>;
+    const normalizedPath = normalizeWellKnownPath(String(item?.path || ''));
+    if (!normalizedPath) {
+      res.status(400).json({
+        error:
+          'Ungültiger .well-known-Pfad (nur A–Z, 0–9, ., _, -, ~, / erlaubt; keine ".."-Segmente oder Leerzeichen).',
+      });
+      return;
+    }
+
+    const rawDomains = Array.isArray(item.domains) ? item.domains : [];
+    const cleanDomains = Array.from(
+      new Set(
+        rawDomains
+          .map((d) => String(d).trim().toLowerCase())
+          .filter((d) => d.length > 0 && d !== '*')
+      )
+    );
+    if (cleanDomains.some((d) => !isSafeDomainPattern(d))) {
+      res.status(400).json({ error: 'Ungültiges Domain-Muster im .well-known-Eintrag.' });
+      return;
+    }
+
+    const responseMode: WellKnownEntry['responseMode'] =
+      item.responseMode === 'redirect' ? 'redirect' : 'inline';
+
+    let contentType = 'text/plain; charset=utf-8';
+    let body = '';
+    let redirectUrl = '';
+    let redirectCode: WellKnownEntry['redirectCode'] = 302;
+
+    if (responseMode === 'redirect') {
+      redirectUrl = String(item.redirectUrl || '').trim();
+      if (!isSafeWellKnownRedirectUrl(redirectUrl)) {
+        res.status(400).json({
+          error: 'Ungültige Ziel-URL für Weiterleitung (nur https://, http:// oder relativer /Pfad erlaubt).',
+        });
+        return;
+      }
+      const validCodes = new Set([301, 302, 307, 308]);
+      redirectCode = (validCodes.has(Number(item.redirectCode))
+        ? Number(item.redirectCode)
+        : 302) as WellKnownEntry['redirectCode'];
+    } else {
+      contentType = String(item.contentType || 'text/plain; charset=utf-8').trim();
+      if (!isSafeWellKnownContentType(contentType)) {
+        res.status(400).json({
+          error:
+            'Ungültiger oder nicht erlaubter Content-Type (HTML, SVG und JavaScript sind für .well-known aus Sicherheitsgründen blockiert).',
+        });
+        return;
+      }
+      body = String(item.body ?? '');
+      if (body.length > 65536) {
+        res.status(400).json({ error: 'Inhalt darf maximal 64 KB groß sein.' });
+        return;
+      }
+    }
+
+    const cacheSecsRaw = Number(item.cacheControlSecs ?? 3600);
+    const cacheControlSecs = Number.isFinite(cacheSecsRaw)
+      ? Math.max(0, Math.min(31536000, Math.floor(cacheSecsRaw)))
+      : 3600;
+
+    const sanitizedEntry: WellKnownEntry = {
+      id: String(item.id || `wk-${Date.now()}`).slice(0, 80),
+      path: normalizedPath,
+      domains: cleanDomains,
+      responseMode,
+      contentType,
+      body,
+      redirectUrl,
+      redirectCode,
+      corsEnabled: Boolean(item.corsEnabled),
+      cacheControlSecs,
+      bypassSecurity: item.bypassSecurity !== false,
+      customHeaders: sanitizeWellKnownHeaders(item.customHeaders),
+      description: String(item.description || '')
+        .replace(/[\r\n\0]+/g, ' ')
+        .trim()
+        .slice(0, 140),
+      enabled: item.enabled !== false,
+      createdAt: String(item.createdAt || new Date().toISOString().slice(0, 10)).slice(0, 20),
+    };
+
+    const existingList = state.wellKnownEntries || [];
+    const exists = existingList.some((w) => w.id === sanitizedEntry.id);
+    state.wellKnownEntries = exists
+      ? existingList.map((w) => (w.id === sanitizedEntry.id ? sanitizedEntry : w))
+      : [sanitizedEntry, ...existingList];
+
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      exists ? '.well-known-Eintrag aktualisiert' : '.well-known-Eintrag angelegt',
+      'Well-Known',
+      `/.well-known/${sanitizedEntry.path}${sanitizedEntry.domains.length ? ` (${sanitizedEntry.domains[0]})` : ' (global)'}`
+    );
+    res.json(state);
+  });
+
+  app.post('/api/v1/well-known/:id/toggle', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const target = (state.wellKnownEntries || []).find((w) => w.id === req.params.id);
+    if (target) {
+      target.enabled = !target.enabled;
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        target.enabled ? '.well-known-Eintrag aktiviert' : '.well-known-Eintrag deaktiviert',
+        'Well-Known',
+        `/.well-known/${target.path}`
+      );
+    }
+    res.json(state);
+  });
+
+  app.delete('/api/v1/well-known/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const target = (state.wellKnownEntries || []).find((w) => w.id === req.params.id);
+    state.wellKnownEntries = (state.wellKnownEntries || []).filter((w) => w.id !== req.params.id);
+    if (target) {
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        '.well-known-Eintrag gelöscht',
+        'Well-Known',
+        `/.well-known/${target.path}`
+      );
+    }
     res.json(state);
   });
 

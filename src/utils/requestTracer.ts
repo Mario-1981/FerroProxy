@@ -5,6 +5,7 @@ import type {
   ProxyState,
   RedirectionHost,
   TlsCertificate,
+  WellKnownEntry,
 } from '../types/proxy';
 
 export interface TraceRequest {
@@ -33,11 +34,13 @@ export interface TraceStage {
 export interface TraceResult {
   httpStatus: number;
   statusText: string;
-  outcome: 'proxied' | 'redirected' | 'blocked' | 'not_found' | 'websocket' | 'challenge';
+  outcome: 'proxied' | 'redirected' | 'blocked' | 'not_found' | 'websocket' | 'challenge' | 'well_known';
   upstreamUrl: string | null;
   matchedCertificate: TlsCertificate | null;
   matchedHost: ProxyHost | null;
   matchedRedirection: RedirectionHost | null;
+  matchedWellKnown?: WellKnownEntry | null;
+  responseBodyPreview?: string;
   stages: TraceStage[];
   forwardedHeaders: Record<string, string>;
   responseHeaders: Record<string, string>;
@@ -434,6 +437,97 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
       status: 'info',
       detail: 'Unverschlüsselte HTTP-Anfrage — TLS-Handshake übersprungen',
     });
+  }
+
+  const findWellKnown = (bypassOnly: boolean): WellKnownEntry | null => {
+    if (!normalizedPath.startsWith('/.well-known/')) return null;
+    const subpath = normalizedPath.slice('/.well-known/'.length).split('?')[0];
+    if (!subpath) return null;
+    const candidates = (state.wellKnownEntries || []).filter(
+      (e) => e.enabled && e.path === subpath && e.bypassSecurity === bypassOnly
+    );
+    const domainSpecific = candidates.find(
+      (e) => e.domains.length > 0 && e.domains.some((d) => matchDomain(d, cleanHost))
+    );
+    if (domainSpecific) return domainSpecific;
+    return candidates.find((e) => e.domains.length === 0) ?? null;
+  };
+
+  const buildWellKnownResult = (
+    entry: WellKnownEntry,
+    stepLabel: string,
+    hostObj: ProxyHost | null
+  ): TraceResult => {
+    const scopeLabel =
+      entry.domains.length > 0 ? `Domain-spezifisch (${entry.domains.join(', ')})` : 'Global (*)';
+    const responseHeaders: Record<string, string> = {
+      Server: 'FerroProxy/Rust',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control':
+        entry.cacheControlSecs > 0 ? `public, max-age=${entry.cacheControlSecs}` : 'no-cache',
+      ...entry.customHeaders,
+    };
+    if (entry.corsEnabled) {
+      responseHeaders['Access-Control-Allow-Origin'] = '*';
+    }
+
+    if (entry.responseMode === 'redirect') {
+      responseHeaders.Location = entry.redirectUrl;
+      const statusText =
+        entry.redirectCode === 301
+          ? 'Moved Permanently'
+          : entry.redirectCode === 302
+            ? 'Found'
+            : entry.redirectCode === 307
+              ? 'Temporary Redirect'
+              : 'Permanent Redirect';
+      stages.push({
+        step: stepLabel,
+        module: 'src/proxy.rs',
+        status: 'redirect',
+        detail: `/.well-known/${entry.path} (${scopeLabel}) → HTTP ${entry.redirectCode} Weiterleitung nach ${entry.redirectUrl}`,
+      });
+      return {
+        httpStatus: entry.redirectCode,
+        statusText,
+        outcome: 'redirected',
+        upstreamUrl: entry.redirectUrl,
+        matchedCertificate: matchedCert,
+        matchedHost: hostObj,
+        matchedRedirection: null,
+        matchedWellKnown: entry,
+        stages,
+        forwardedHeaders: {},
+        responseHeaders,
+      };
+    }
+
+    responseHeaders['Content-Type'] = entry.contentType || 'text/plain; charset=utf-8';
+    stages.push({
+      step: stepLabel,
+      module: 'src/proxy.rs',
+      status: 'pass',
+      detail: `Direktantwort für /.well-known/${entry.path} (${scopeLabel} · ${responseHeaders['Content-Type']}${entry.corsEnabled ? ' · CORS *' : ''}) — kein Upstream-Aufruf`,
+    });
+    return {
+      httpStatus: 200,
+      statusText: 'OK (.well-known)',
+      outcome: 'well_known',
+      upstreamUrl: null,
+      matchedCertificate: matchedCert,
+      matchedHost: hostObj,
+      matchedRedirection: null,
+      matchedWellKnown: entry,
+      responseBodyPreview: entry.body,
+      stages,
+      forwardedHeaders: {},
+      responseHeaders,
+    };
+  };
+
+  const earlyWellKnown = findWellKnown(true);
+  if (earlyWellKnown) {
+    return buildWellKnownResult(earlyWellKnown, '3. Custom .well-known (RFC 8615)', null);
   }
 
   const matchedRedir = state.redirectionHosts.find(
@@ -967,6 +1061,11 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
       status: 'info',
       detail: 'Öffentlich zugänglich — keine Zugriffsliste zugewiesen',
     });
+  }
+
+  const protectedWellKnown = findWellKnown(false);
+  if (protectedWellKnown) {
+    return buildWellKnownResult(protectedWellKnown, '5. Custom .well-known (geschützt)', matchedHost);
   }
 
   const sortedLocations = [...matchedHost.locations].sort((a, b) => b.path.length - a.path.length);

@@ -716,6 +716,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub streams: Vec<StreamRule>,
     #[serde(default)]
+    pub well_known: Vec<WellKnownEntry>,
+    #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
     #[serde(default)]
     pub access_lists: Vec<AccessList>,
@@ -1122,8 +1124,42 @@ pub struct BasicAuthUser {
     pub allowed_ips: Vec<String>, // Benutzerspezifische IP-CIDR-Regeln
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WellKnownEntry {
+    pub id: String,
+    pub path: String, // Relativer Pfad unter /.well-known/, z. B. "security.txt" oder "matrix/server"
+    #[serde(default)]
+    pub domains: Vec<String>, // Leer = Global für alle Domains
+    #[serde(default = "default_well_known_mode")]
+    pub response_mode: String, // "inline" | "redirect"
+    #[serde(default = "default_well_known_ct")]
+    pub content_type: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub redirect_url: String,
+    #[serde(default = "default_well_known_redirect_code")]
+    pub redirect_code: u16,
+    #[serde(default)]
+    pub cors_enabled: bool,
+    #[serde(default = "default_well_known_cache")]
+    pub cache_control_secs: u64,
+    #[serde(default = "default_true")]
+    pub bypass_security: bool,
+    #[serde(default)]
+    pub custom_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 fn default_true() -> bool { true }
 fn default_auth_mode() -> String { "basic".to_string() }
+fn default_well_known_mode() -> String { "inline".to_string() }
+fn default_well_known_ct() -> String { "text/plain; charset=utf-8".to_string() }
+fn default_well_known_redirect_code() -> u16 { 302 }
+fn default_well_known_cache() -> u64 { 3600 }
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -1134,6 +1170,7 @@ impl Default for AppConfig {
             proxy_hosts: Vec::new(),
             redirection_hosts: Vec::new(),
             streams: Vec::new(),
+            well_known: Vec::new(),
             certificates: Vec::new(),
             access_lists: Vec::new(),
             crowdsec: CrowdSecConfig::default(),
@@ -1197,6 +1234,46 @@ pub fn domain_matches(pattern: &str, host: &str) -> bool {
     }
     false
 }
+
+pub fn normalize_well_known_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("/.well-known/") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix(".well-known/") {
+        s = rest;
+    }
+    let s = s.trim_matches('/');
+    if s.is_empty() || s.len() > 200 || s.contains("..") || s.contains("//") || s.contains('\\\\') {
+        return None;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'/'))
+    {
+        return None;
+    }
+    if s.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+pub fn is_safe_well_known_content_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 || trimmed.contains('\\r') || trimmed.contains('\\n') {
+        return false;
+    }
+    let base = trimmed.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    !matches!(
+        base.as_str(),
+        "" | "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+    ) && base.contains('/')
+}
 `;
 
 const SRC_PROXY_RS = `use std::convert::Infallible;
@@ -1219,7 +1296,10 @@ use tracing::{debug, warn};
 
 use crate::access::{AccessDecision, evaluate_access_list_async};
 use crate::auth::JwtSigner;
-use crate::config::{AppConfig, BotProtectionConfig, domain_matches};
+use crate::config::{
+    AppConfig, BotProtectionConfig, WellKnownEntry, domain_matches,
+    is_safe_well_known_content_type, normalize_well_known_path,
+};
 use crate::crowdsec::{CrowdSecBouncer, CrowdSecVerdict};
 use crate::geoip::{GeoIpFilter, GeoIpVerdict};
 use crate::pow::{PowDecision, evaluate_pow};
@@ -1314,6 +1394,11 @@ pub async fn handle_request(
         .to_ascii_lowercase();
 
     let cfg = ctx.config.load();
+
+    // Benutzerdefinierte /.well-known/* Einträge (RFC 8615) mit bypass_security = true vor Redirects & Schutzfiltern
+    if let Some(wk) = find_well_known_entry(&cfg.well_known, &clean_host, &path, true) {
+        return Ok(build_well_known_response(wk, req.method()));
+    }
 
     // Weiterleitungs-Hosts prüfen
     if let Some(redir) = cfg
@@ -1539,6 +1624,11 @@ pub async fn handle_request(
         }
     }
 
+    // Geschützte /.well-known/* Einträge (bypass_security = false) nach GeoIP/CrowdSec/PoW/ACL ausliefern
+    if let Some(wk) = find_well_known_entry(&cfg.well_known, &clean_host, &path, false) {
+        return Ok(build_well_known_response(wk, req.method()));
+    }
+
     // Custom Location (Longest-Prefix-Match)
     let mut locations = host_cfg.locations.clone();
     locations.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
@@ -1694,6 +1784,125 @@ fn redirect_response(status: StatusCode, location: &str) -> Response<ProxyBody> 
         .header(http::header::SERVER, "FerroProxy/Rust")
         .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
         .expect("Validierter redirect_response Builder ist stets gültig")
+}
+
+fn find_well_known_entry<'a>(
+    entries: &'a [WellKnownEntry],
+    clean_host: &str,
+    path: &str,
+    bypass_security: bool,
+) -> Option<&'a WellKnownEntry> {
+    let raw_sub = path.strip_prefix("/.well-known/")?;
+    let normalized = normalize_well_known_path(raw_sub)?;
+    let domain_match = entries.iter().find(|e| {
+        e.enabled
+            && e.bypass_security == bypass_security
+            && e.path == normalized
+            && !e.domains.is_empty()
+            && e.domains.iter().any(|d| domain_matches(d, clean_host))
+    });
+    if domain_match.is_some() {
+        return domain_match;
+    }
+    entries.iter().find(|e| {
+        e.enabled
+            && e.bypass_security == bypass_security
+            && e.path == normalized
+            && e.domains.is_empty()
+    })
+}
+
+fn build_well_known_response(entry: &WellKnownEntry, method: &http::Method) -> Response<ProxyBody> {
+    if entry.cors_enabled && *method == http::Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(http::header::SERVER, "FerroProxy/Rust")
+            .header("access-control-allow-origin", "*")
+            .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+            .header("access-control-allow-headers", "Content-Type, Authorization")
+            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .expect("CORS preflight response builder ist stets gültig");
+    }
+
+    if *method != http::Method::GET && *method != http::Method::HEAD {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    }
+
+    let mut builder = Response::builder()
+        .header(http::header::SERVER, "FerroProxy/Rust")
+        .header("x-content-type-options", "nosniff");
+
+    let cache_val = if entry.cache_control_secs > 0 {
+        format!("public, max-age={}", entry.cache_control_secs)
+    } else {
+        "no-cache".to_string()
+    };
+    builder = builder.header(http::header::CACHE_CONTROL, cache_val);
+
+    if entry.cors_enabled {
+        builder = builder.header("access-control-allow-origin", "*");
+    }
+
+    for (k, v) in &entry.custom_headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "set-cookie"
+                | "content-type"
+                | "location"
+                | "transfer-encoding"
+                | "content-length"
+                | "x-content-type-options"
+                | "access-control-allow-credentials"
+        ) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+
+    if entry.response_mode == "redirect" {
+        let target = entry.redirect_url.trim();
+        let valid_target = !target.is_empty()
+            && !target.chars().any(|c| c.is_control() || c.is_whitespace())
+            && ((target.starts_with('/') && !target.starts_with("//"))
+                || target.starts_with("https://")
+                || target.starts_with("http://"));
+        let status = StatusCode::from_u16(entry.redirect_code).unwrap_or(StatusCode::FOUND);
+        if valid_target {
+            if let Ok(loc) = HeaderValue::from_str(target) {
+                return builder
+                    .status(status)
+                    .header(LOCATION, loc)
+                    .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+                    .unwrap_or_else(|_| text_response(StatusCode::BAD_REQUEST, "Ungültiges Weiterleitungsziel"));
+            }
+        }
+        return text_response(StatusCode::BAD_REQUEST, "Ungültiges Weiterleitungsziel");
+    }
+
+    let ct = if is_safe_well_known_content_type(&entry.content_type) {
+        HeaderValue::from_str(&entry.content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("text/plain; charset=utf-8"))
+    } else {
+        HeaderValue::from_static("text/plain; charset=utf-8")
+    };
+    let body = if *method == http::Method::HEAD {
+        Empty::<Bytes>::new().map_err(|never| match never {}).boxed()
+    } else {
+        Full::new(Bytes::from(entry.body.clone()))
+            .map_err(|never| match never {})
+            .boxed()
+    };
+    builder
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, ct)
+        .body(body)
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Well-Known Fehler"))
 }
 `;
 
@@ -3299,7 +3508,8 @@ use crate::auth::{
 };
 use crate::config::{
     AccessList, AdminSecurityConfig, AdminUser, AppConfig, CrowdSecConfig, GeoIpConfig, ProxyHost,
-    RedirectionHost, StreamRule, TlsCertificate, is_safe_file_path,
+    RedirectionHost, StreamRule, TlsCertificate, WellKnownEntry, is_safe_file_path,
+    is_safe_well_known_content_type, normalize_well_known_path,
 };
 use crate::proxy::ProxyContext;
 
@@ -3378,6 +3588,8 @@ pub async fn serve_admin_api(addr: SocketAddr, ctx: Arc<ProxyContext>) -> Result
         .route("/api/v1/hosts/{id}", delete(delete_host))
         .route("/api/v1/redirections", get(list_redirections).post(upsert_redirection))
         .route("/api/v1/streams", get(list_streams).post(upsert_stream))
+        .route("/api/v1/well-known", get(list_well_known).post(upsert_well_known))
+        .route("/api/v1/well-known/{id}", delete(delete_well_known))
         .route("/api/v1/certificates", get(list_certificates).post(upsert_certificate))
         .route("/api/v1/access-lists", get(list_access_lists).post(upsert_access_list))
         .route("/api/v1/reload", post(reload_from_disk))
@@ -3887,6 +4099,69 @@ async fn upsert_stream(
     }
     apply_and_persist(&ctx, cfg).await?;
     Ok(Json(item))
+}
+
+async fn list_well_known(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WellKnownEntry>>, (StatusCode, String)> {
+    let cfg = ctx.config.load();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    Ok(Json(cfg.well_known.clone()))
+}
+
+async fn upsert_well_known(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(mut item): Json<WellKnownEntry>,
+) -> Result<Json<WellKnownEntry>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    let Some(norm) = normalize_well_known_path(&item.path) else {
+        return Err((StatusCode::BAD_REQUEST, "Ungültiger .well-known-Pfad".into()));
+    };
+    item.path = norm;
+    if item.response_mode == "redirect" {
+        let target = item.redirect_url.trim();
+        let valid_target = !target.is_empty()
+            && target.len() <= 1024
+            && !target.chars().any(|c| c.is_control() || c.is_whitespace())
+            && ((target.starts_with('/') && !target.starts_with("//"))
+                || target.starts_with("https://")
+                || target.starts_with("http://"));
+        if !valid_target {
+            return Err((StatusCode::BAD_REQUEST, "Ungültige Weiterleitungs-URL".into()));
+        }
+    } else if !is_safe_well_known_content_type(&item.content_type) {
+        return Err((StatusCode::BAD_REQUEST, "Nicht erlaubter Content-Type".into()));
+    }
+    if item.body.len() > 65536 {
+        return Err((StatusCode::BAD_REQUEST, "Inhalt darf maximal 64 KB groß sein".into()));
+    }
+    if let Some(existing) = cfg.well_known.iter_mut().find(|w| w.id == item.id) {
+        *existing = item.clone();
+    } else {
+        cfg.well_known.push(item.clone());
+    }
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(Json(item))
+}
+
+async fn delete_well_known(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    cfg.well_known.retain(|w| w.id != id);
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_certificates(

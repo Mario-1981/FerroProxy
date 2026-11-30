@@ -315,6 +315,20 @@ export const RoutingTesterView: React.FC<RoutingTesterViewProps> = ({ state }) =
             >
               301 Weiterleitung (www)
             </button>
+            <button
+              onClick={() =>
+                applyPreset({
+                  scheme: 'https',
+                  host: 'meinedomain.de',
+                  path: '/.well-known/matrix/server',
+                  clientIp: '203.0.113.15',
+                  websocketUpgrade: false,
+                })
+              }
+              className="px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-orange-400 dark:hover:border-orange-600 rounded-lg text-slate-700 dark:text-slate-300 transition-colors"
+            >
+              .well-known (Matrix)
+            </button>
           </div>
 
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -573,6 +587,16 @@ export const RoutingTesterView: React.FC<RoutingTesterViewProps> = ({ state }) =
                   </dl>
                 </div>
               </div>
+              {result.responseBodyPreview !== undefined && (
+                <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Ausgelieferter .well-known-Inhalt
+                  </div>
+                  <pre className="p-3 font-mono text-[11.5px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto whitespace-pre-wrap break-words text-slate-800 dark:text-slate-200">
+                    {result.responseBodyPreview || '(leerer Body)'}
+                  </pre>
+                </div>
+              )}
             </section>
           </div>
         </>

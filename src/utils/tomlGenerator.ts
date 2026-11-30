@@ -245,6 +245,37 @@ export function generateFerroProxyToml(state: ProxyState): string {
     lines.push('');
   }
 
+  for (const wk of state.wellKnownEntries || []) {
+    lines.push('[[well_known]]');
+    lines.push(`id = "${escapeToml(wk.id)}"`);
+    lines.push(`path = "${escapeToml(wk.path)}"`);
+    lines.push(`domains = ${tomlStringArray(wk.domains)}`);
+    lines.push(`response_mode = "${wk.responseMode}"`);
+    if (wk.responseMode === 'redirect') {
+      lines.push(`redirect_url = "${escapeToml(wk.redirectUrl)}"`);
+      lines.push(`redirect_code = ${wk.redirectCode}`);
+    } else {
+      lines.push(`content_type = "${escapeToml(wk.contentType)}"`);
+      lines.push(`body = "${escapeToml(wk.body)}"`);
+    }
+    lines.push(`cors_enabled = ${wk.corsEnabled}`);
+    lines.push(`cache_control_secs = ${wk.cacheControlSecs}`);
+    lines.push(`bypass_security = ${wk.bypassSecurity}`);
+    if (wk.description) {
+      lines.push(`description = "${escapeToml(wk.description)}"`);
+    }
+    lines.push(`enabled = ${wk.enabled}`);
+    const wkHeaders = Object.entries(wk.customHeaders || {});
+    if (wkHeaders.length > 0) {
+      lines.push('');
+      lines.push('  [well_known.custom_headers]');
+      for (const [k, v] of wkHeaders) {
+        lines.push(`  "${escapeToml(k)}" = "${escapeToml(v)}"`);
+      }
+    }
+    lines.push('');
+  }
+
   return lines.join('\n');
 }
 
