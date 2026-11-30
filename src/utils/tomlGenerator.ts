@@ -108,7 +108,52 @@ export function generateFerroProxyToml(state: ProxyState): string {
     lines.push(`cert_path = "${escapeToml(cert.certPath)}"`);
     lines.push(`key_path = "${escapeToml(cert.keyPath)}"`);
     lines.push(`expires_at = "${escapeToml(cert.expiresAt)}"`);
+    if (cert.syncedFromSourceId) {
+      lines.push(`synced_from_source_id = "${escapeToml(cert.syncedFromSourceId)}"`);
+    }
     lines.push('');
+  }
+
+  // Zertifikats-Verteilungs-API (Pull-API für externe Tools & Sekundär-FerroProxy)
+  if (state.certApi) {
+    lines.push('[cert_api]');
+    lines.push(`enabled = ${state.certApi.enabled}`);
+    lines.push(`allow_private_key_export = ${state.certApi.allowPrivateKeyExport}`);
+    lines.push(`allowed_cidrs = ${tomlStringArray(state.certApi.allowedCidrs)}`);
+    lines.push('');
+    for (const tok of state.certApi.tokens) {
+      lines.push('  [[cert_api.tokens]]');
+      lines.push(`  id = "${escapeToml(tok.id)}"`);
+      lines.push(`  name = "${escapeToml(tok.name)}"`);
+      lines.push(`  token_prefix = "${escapeToml(tok.tokenPrefix)}"`);
+      lines.push(`  token_hash = "${escapeToml(tok.tokenHash)}"`);
+      lines.push(`  allowed_domains = ${tomlStringArray(tok.allowedDomains)}`);
+      lines.push(`  allowed_ips = ${tomlStringArray(tok.allowedIps)}`);
+      lines.push(`  include_private_key = ${tok.includePrivateKey}`);
+      lines.push(`  enabled = ${tok.enabled}`);
+      if (tok.expiresAt) lines.push(`  expires_at = "${escapeToml(tok.expiresAt)}"`);
+      lines.push('');
+    }
+  }
+
+  // FerroProxy-zu-FerroProxy Zertifikats-Synchronisation (Sekundär-Knoten)
+  if (state.certSync) {
+    lines.push('[cert_sync]');
+    lines.push(`enabled = ${state.certSync.enabled}`);
+    lines.push('');
+    for (const src of state.certSync.sources) {
+      lines.push('  [[cert_sync.sources]]');
+      lines.push(`  id = "${escapeToml(src.id)}"`);
+      lines.push(`  name = "${escapeToml(src.name)}"`);
+      lines.push(`  base_url = "${escapeToml(src.baseUrl)}"`);
+      lines.push(`  token_env = "${escapeToml(src.tokenEnv)}"`);
+      lines.push(`  domain_filter = ${tomlStringArray(src.domainFilter)}`);
+      lines.push(`  sync_interval_mins = ${src.syncIntervalMins}`);
+      lines.push(`  target_dir = "${escapeToml(src.targetDir)}"`);
+      lines.push(`  allow_self_signed_tls = ${src.allowSelfSignedTls}`);
+      lines.push(`  enabled = ${src.enabled}`);
+      lines.push('');
+    }
   }
 
   for (const acl of state.accessLists) {
@@ -309,6 +354,14 @@ export function generateDockerComposeYaml(state: ProxyState): string {
     .filter((u) => u.totpEnabled)
     .map((u) => `FERROPROXY_TOTP_${u.id.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`);
 
+  const certSyncEnvVars = Array.from(
+    new Set(
+      (state.certSync?.sources || [])
+        .filter((s) => s.enabled && s.tokenEnv)
+        .map((s) => s.tokenEnv)
+    )
+  );
+
   const envLines = [
     '      - RUST_LOG=ferroproxy=info,tower_http=info',
     '      - FERROPROXY_JWT_SECRET=${FERROPROXY_JWT_SECRET:?Bitte JWT-Secret setzen}',
@@ -324,6 +377,9 @@ export function generateDockerComposeYaml(state: ProxyState): string {
         ]
       : []),
     ...oidcEnvVars.map((envName) => `      - ${envName}=\${${envName}:?Bitte OIDC-Secret setzen}`),
+    ...certSyncEnvVars.map(
+      (envName) => `      - ${envName}=\${${envName}:?Bitte FerroProxy Cert-Sync API-Token setzen}`
+    ),
   ];
 
   const crowdsecService = state.crowdsec.enabled

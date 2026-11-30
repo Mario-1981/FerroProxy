@@ -166,7 +166,7 @@ export interface StreamRule {
   createdAt: string;
 }
 
-export type CertificateProvider = 'letsencrypt' | 'custom';
+export type CertificateProvider = 'letsencrypt' | 'custom' | 'synced';
 export type AcmeChallenge = 'http-01' | 'dns-01';
 
 export interface TlsCertificate {
@@ -182,6 +182,54 @@ export interface TlsCertificate {
   fingerprint: string;
   certPath: string;
   keyPath: string;
+  syncedFromSourceId?: string;
+  syncedFromName?: string;
+  hasPemMaterial?: boolean;
+}
+
+export interface CertApiToken {
+  id: string;
+  name: string;
+  tokenPrefix: string; // Sichtbares Präfix zur Zuordnung, z. B. "fp_cert_9f2a..."
+  tokenHash: string; // SHA-256 Hex-Hash (Klartext wird nie gespeichert)
+  allowedDomains: string[]; // Leer = Zugriff auf alle Zertifikate
+  allowedIps: string[]; // Optionale CIDR-Allowlist pro Token
+  includePrivateKey: boolean; // Steuert Abruf von privkey.pem und Combined Bundle
+  enabled: boolean;
+  createdAt: string;
+  expiresAt?: string;
+  lastUsedAt?: string;
+}
+
+export interface CertApiConfig {
+  enabled: boolean;
+  allowPrivateKeyExport: boolean;
+  allowedCidrs: string[];
+  tokens: CertApiToken[];
+}
+
+export type CertSyncStatus = 'idle' | 'ok' | 'error';
+
+export interface CertSyncSource {
+  id: string;
+  name: string;
+  baseUrl: string;
+  tokenEnv: string; // Name der Umgebungsvariable für Rust/TOML (nie Klartext in Config)
+  hasToken: boolean; // Zeigt an, ob ein Live-Token im Server-Speicher hinterlegt ist
+  domainFilter: string[]; // Leer = alle vom Hub freigegebenen Zertifikate übernehmen
+  syncIntervalMins: number;
+  targetDir: string;
+  allowSelfSignedTls: boolean;
+  enabled: boolean;
+  lastSyncAt?: string;
+  lastSyncStatus: CertSyncStatus;
+  lastSyncMessage?: string;
+  syncedCount: number;
+}
+
+export interface CertSyncConfig {
+  enabled: boolean;
+  sources: CertSyncSource[];
 }
 
 export interface AccessClientRule {
@@ -284,6 +332,8 @@ export interface ProxyState {
   streams: StreamRule[];
   wellKnownEntries: WellKnownEntry[];
   certificates: TlsCertificate[];
+  certApi: CertApiConfig;
+  certSync: CertSyncConfig;
   accessLists: AccessList[];
   auditLog: AuditEntry[];
 }

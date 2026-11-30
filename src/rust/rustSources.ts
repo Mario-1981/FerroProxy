@@ -201,6 +201,9 @@ async fn run_server(config_path: PathBuf) -> Result<()> {
     // CrowdSec LAPI Stream-Poller im Hintergrund starten (aktualisiert DashMap-Cache asynchron)
     crowdsec.spawn_stream_poller(shared_config.clone(), ctx.auth_client.clone());
 
+    // FerroProxy-zu-FerroProxy Zertifikats-Sync im Hintergrund starten (falls konfiguriert)
+    tls::spawn_cert_sync_loop(ctx.clone());
+
     // 1. Gesicherte Admin REST API mit JWT + Admin-Konten + IP-CIDR-Kontrolle (:81)
     let admin_addr: SocketAddr = cfg.server.admin_listen.parse()?;
     let api_ctx = ctx.clone();
@@ -720,6 +723,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
     #[serde(default)]
+    pub cert_api: CertApiConfig,
+    #[serde(default)]
+    pub cert_sync: CertSyncConfig,
+    #[serde(default)]
     pub access_lists: Vec<AccessList>,
     #[serde(default)]
     pub crowdsec: CrowdSecConfig,
@@ -1061,7 +1068,80 @@ pub struct TlsCertificate {
     pub cert_path: String,
     pub key_path: String,
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub synced_from_source_id: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertApiToken {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub token_prefix: String,
+    pub token_hash: String, // SHA-256 Hex-Hash (niemals Klartext speichern)
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default = "default_true")]
+    pub include_private_key: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertApiConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_private_key_export: bool,
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
+    #[serde(default)]
+    pub tokens: Vec<CertApiToken>,
+}
+
+impl Default for CertApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_private_key_export: true,
+            allowed_cidrs: Vec::new(),
+            tokens: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertSyncSource {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub token_env: String, // Name der Umgebungsvariable für das Bearer-Token
+    #[serde(default)]
+    pub domain_filter: Vec<String>,
+    #[serde(default = "default_cert_sync_interval")]
+    pub sync_interval_mins: u64,
+    #[serde(default = "default_cert_sync_dir")]
+    pub target_dir: String,
+    #[serde(default)]
+    pub allow_self_signed_tls: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CertSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sources: Vec<CertSyncSource>,
+}
+
+fn default_cert_sync_interval() -> u64 { 60 }
+fn default_cert_sync_dir() -> String { "/data/certs/synced".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessList {
@@ -1172,6 +1252,8 @@ impl Default for AppConfig {
             streams: Vec::new(),
             well_known: Vec::new(),
             certificates: Vec::new(),
+            cert_api: CertApiConfig::default(),
+            cert_sync: CertSyncConfig::default(),
             access_lists: Vec::new(),
             crowdsec: CrowdSecConfig::default(),
             geoip: GeoIpConfig::default(),
@@ -2022,6 +2104,163 @@ fn build_self_signed_fallback() -> Result<Arc<CertifiedKey>> {
     let key_der = PrivateKeyDer::Pkcs8(generated.key_pair.serialize_der().into());
     let signing_key = any_supported_type(&key_der)?;
     Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
+}
+
+#[derive(serde::Deserialize)]
+struct SyncBundleResponse {
+    #[serde(default)]
+    certificates: Vec<SyncedBundleCert>,
+}
+
+#[derive(serde::Deserialize)]
+struct SyncedBundleCert {
+    id: String,
+    #[serde(rename = "niceName")]
+    nice_name: Option<String>,
+    #[serde(rename = "domainNames", default)]
+    domain_names: Vec<String>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<String>,
+    #[serde(rename = "fullchainPem")]
+    fullchain_pem: String,
+    #[serde(rename = "privkeyPem")]
+    privkey_pem: Option<String>,
+}
+
+/// Hintergrund-Aufgabe: Synchronisiert periodisch Zertifikate von primären FerroProxy-Instanzen
+/// und lädt den SNI-Resolver atomar ohne Neustart neu.
+pub fn spawn_cert_sync_loop(ctx: Arc<crate::proxy::ProxyContext>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        loop {
+            interval.tick().await;
+            let cfg_snapshot = ctx.config.load();
+            if !cfg_snapshot.cert_sync.enabled || cfg_snapshot.cert_sync.sources.is_empty() {
+                continue;
+            }
+            for source in &cfg_snapshot.cert_sync.sources {
+                if !source.enabled {
+                    continue;
+                }
+                if let Err(err) = sync_from_remote_source(&ctx, source).await {
+                    warn!(source = %source.name, ?err, "FerroProxy Cert-Sync fehlgeschlagen");
+                }
+            }
+        }
+    });
+}
+
+async fn sync_from_remote_source(
+    ctx: &Arc<crate::proxy::ProxyContext>,
+    source: &crate::config::CertSyncSource,
+) -> Result<()> {
+    let Ok(token) = std::env::var(&source.token_env) else {
+        anyhow::bail!("Umgebungsvariable {} für Cert-Sync-Token nicht gesetzt", source.token_env);
+    };
+    if token.trim().is_empty() {
+        anyhow::bail!("Cert-Sync-Token in {} ist leer", source.token_env);
+    }
+    let base = source.base_url.trim_end_matches('/');
+    let url = if source.domain_filter.is_empty() {
+        format!("{base}/api/v1/cert-export/bundle/sync")
+    } else {
+        format!("{base}/api/v1/cert-export/bundle/sync?domains={}", source.domain_filter.join(","))
+    };
+
+    let req = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(&url)
+        .header(http::header::AUTHORIZATION, format!("Bearer {}", token.trim()))
+        .header(http::header::ACCEPT, "application/json")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())?;
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        ctx.auth_client.request(req),
+    )
+    .await??;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("Remote-FerroProxy antwortete mit HTTP {}", resp.status());
+    }
+
+    use http_body_util::BodyExt;
+    let body_bytes = resp.into_body().collect().await?.to_bytes();
+    let bundle: SyncBundleResponse = serde_json::from_slice(&body_bytes)?;
+
+    let mut updated = 0usize;
+    let _guard = ctx.config_write_lock.lock().await;
+    let mut next_cfg = (**ctx.config.load()).clone();
+
+    for item in bundle.certificates {
+        let Some(primary_domain) = item.domain_names.first() else { continue };
+        let Some(privkey_pem) = item.privkey_pem.as_deref() else { continue };
+        if !item.fullchain_pem.contains("-----BEGIN CERTIFICATE-----")
+            || !privkey_pem.contains("PRIVATE KEY-----")
+        {
+            continue;
+        }
+        let slug: String = primary_domain
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
+        let target_dir = format!("{}/{}", source.target_dir.trim_end_matches('/'), slug);
+        let cert_path = format!("{target_dir}/fullchain.pem");
+        let key_path = format!("{target_dir}/privkey.pem");
+        if !crate::config::is_safe_file_path(&cert_path) || !crate::config::is_safe_file_path(&key_path) {
+            continue;
+        }
+        std::fs::create_dir_all(&target_dir)?;
+        write_pem_atomic(Path::new(&cert_path), item.fullchain_pem.as_bytes(), false)?;
+        write_pem_atomic(Path::new(&key_path), privkey_pem.as_bytes(), true)?;
+
+        let synced_id = format!("cert-sync-{}-{}", source.id, item.id);
+        let cert_entry = crate::config::TlsCertificate {
+            id: synced_id.clone(),
+            nice_name: format!(
+                "{} (Sync: {})",
+                item.nice_name.unwrap_or_else(|| primary_domain.clone()),
+                source.name
+            ),
+            provider: "synced".into(),
+            domain_names: item.domain_names,
+            acme_email: None,
+            acme_challenge: None,
+            auto_renew: false,
+            cert_path,
+            key_path,
+            expires_at: item.expires_at,
+            synced_from_source_id: Some(source.id.clone()),
+        };
+
+        if let Some(existing) = next_cfg.certificates.iter_mut().find(|c| c.id == synced_id) {
+            *existing = cert_entry;
+        } else {
+            next_cfg.certificates.push(cert_entry);
+        }
+        updated += 1;
+    }
+
+    if updated > 0 {
+        let _ = next_cfg.save_atomic(&ctx.config_path);
+        ctx.cert_resolver.reload_from_config(&next_cfg);
+        ctx.config.store(Arc::new(next_cfg));
+        info!(source = %source.name, count = updated, "Zertifikate per FerroProxy-Sync aktualisiert");
+    }
+    Ok(())
+}
+
+fn write_pem_atomic(dest: &Path, data: &[u8], secret_key: bool) -> Result<()> {
+    let tmp = dest.with_extension("pem.tmp");
+    std::fs::write(&tmp, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if secret_key { 0o600 } else { 0o644 };
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    }
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
 }
 `;
 
@@ -3491,13 +3730,15 @@ const SRC_API_RS = `use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
@@ -3507,8 +3748,9 @@ use crate::auth::{
     verify_totp_rfc6238, verify_webauthn_assertion,
 };
 use crate::config::{
-    AccessList, AdminSecurityConfig, AdminUser, AppConfig, CrowdSecConfig, GeoIpConfig, ProxyHost,
-    RedirectionHost, StreamRule, TlsCertificate, WellKnownEntry, is_safe_file_path,
+    AccessList, AdminSecurityConfig, AdminUser, AppConfig, CertApiConfig, CertApiToken,
+    CertSyncConfig, CertSyncSource, CrowdSecConfig, GeoIpConfig, ProxyHost, RedirectionHost,
+    StreamRule, TlsCertificate, WellKnownEntry, domain_matches, is_safe_file_path,
     is_safe_well_known_content_type, normalize_well_known_path,
 };
 use crate::proxy::ProxyContext;
@@ -3591,6 +3833,15 @@ pub async fn serve_admin_api(addr: SocketAddr, ctx: Arc<ProxyContext>) -> Result
         .route("/api/v1/well-known", get(list_well_known).post(upsert_well_known))
         .route("/api/v1/well-known/{id}", delete(delete_well_known))
         .route("/api/v1/certificates", get(list_certificates).post(upsert_certificate))
+        .route("/api/v1/cert-export", get(cert_export_list))
+        .route("/api/v1/cert-export/bundle/sync", get(cert_export_bundle_sync))
+        .route("/api/v1/cert-export/{selector}", get(cert_export_single))
+        .route("/api/v1/cert-api/config", put(update_cert_api_config))
+        .route("/api/v1/cert-api/tokens", post(upsert_cert_api_token))
+        .route("/api/v1/cert-api/tokens/{id}", delete(delete_cert_api_token))
+        .route("/api/v1/cert-sync/config", put(update_cert_sync_config))
+        .route("/api/v1/cert-sync/sources", post(upsert_cert_sync_source))
+        .route("/api/v1/cert-sync/sources/{id}", delete(delete_cert_sync_source))
         .route("/api/v1/access-lists", get(list_access_lists).post(upsert_access_list))
         .route("/api/v1/reload", post(reload_from_disk))
         .layer(cors)
@@ -4254,6 +4505,349 @@ async fn apply_and_persist(
     ctx.config.store(Arc::new(next_cfg));
     info!("Konfiguration atomar gespeichert und Hot-Reload durchgeführt");
     Ok(())
+}
+
+// =============================================================================
+// Zertifikats-Verteilungs-API (Pull-API für externe Tools & Sekundär-FerroProxy)
+// =============================================================================
+#[derive(Deserialize)]
+struct CertExportQuery {
+    format: Option<String>,
+    domains: Option<String>,
+}
+
+fn ct_eq_hex(a: &str, b: &str) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authenticate_cert_api_token<'a>(
+    cfg: &'a AppConfig,
+    headers: &HeaderMap,
+    peer_ip: std::net::IpAddr,
+) -> Result<&'a CertApiToken, (StatusCode, String)> {
+    if !cfg.cert_api.enabled {
+        return Err((StatusCode::FORBIDDEN, "Zertifikats-API ist deaktiviert".into()));
+    }
+    if !cfg.cert_api.allowed_cidrs.is_empty()
+        && !ip_allowed_by_cidrs(peer_ip, &cfg.cert_api.allowed_cidrs, false)
+    {
+        return Err((StatusCode::FORBIDDEN, "IP-Adresse nicht für Zertifikats-API freigegeben".into()));
+    }
+
+    let raw_token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-cert-api-key").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| s.len() >= 16)
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "API-Token fehlt".into()))?;
+
+    let digest = hex::encode(Sha256::digest(raw_token.as_bytes()));
+    let matched = cfg
+        .cert_api
+        .tokens
+        .iter()
+        .find(|t| ct_eq_hex(&t.token_hash, &digest))
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Ungültiges Zertifikats-API-Token".into()))?;
+
+    if !matched.enabled {
+        return Err((StatusCode::FORBIDDEN, "API-Token ist deaktiviert".into()));
+    }
+    if !matched.allowed_ips.is_empty() && !ip_allowed_by_cidrs(peer_ip, &matched.allowed_ips, false) {
+        return Err((StatusCode::FORBIDDEN, "Client-IP nicht für dieses Token zugelassen".into()));
+    }
+    Ok(matched)
+}
+
+fn cert_allowed_for_domains(cert: &TlsCertificate, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    cert.domain_names.iter().any(|cd| {
+        allowed
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(cd) || domain_matches(a, cd) || domain_matches(cd, a))
+    })
+}
+
+async fn cert_export_list(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let cfg = ctx.config.load();
+    let token = authenticate_cert_api_token(&cfg, &headers, peer.ip())?;
+    let privkey_ok = cfg.cert_api.allow_private_key_export && token.include_private_key;
+
+    let items: Vec<Value> = cfg
+        .certificates
+        .iter()
+        .filter(|c| cert_allowed_for_domains(c, &token.allowed_domains))
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "niceName": c.nice_name,
+                "provider": c.provider,
+                "domainNames": c.domain_names,
+                "expiresAt": c.expires_at,
+                "privateKeyAllowed": privkey_ok
+            })
+        })
+        .collect();
+
+    let mut resp = Json(json!({
+        "apiVersion": "v1",
+        "count": items.len(),
+        "privateKeyAllowed": privkey_ok,
+        "certificates": items
+    }))
+    .into_response();
+    resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn cert_export_bundle_sync(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<CertExportQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let cfg = ctx.config.load();
+    let token = authenticate_cert_api_token(&cfg, &headers, peer.ip())?;
+    let privkey_ok = cfg.cert_api.allow_private_key_export && token.include_private_key;
+    let domain_filter: Vec<String> = query
+        .domains
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    for cert in &cfg.certificates {
+        if !cert_allowed_for_domains(cert, &token.allowed_domains) {
+            continue;
+        }
+        if !domain_filter.is_empty() && !cert_allowed_for_domains(cert, &domain_filter) {
+            continue;
+        }
+        if !is_safe_file_path(&cert.cert_path) || !is_safe_file_path(&cert.key_path) {
+            continue;
+        }
+        let Ok(fullchain) = std::fs::read_to_string(&cert.cert_path) else { continue };
+        let mut obj = json!({
+            "id": cert.id,
+            "niceName": cert.nice_name,
+            "domainNames": cert.domain_names,
+            "expiresAt": cert.expires_at,
+            "fullchainPem": fullchain
+        });
+        if privkey_ok {
+            if let Ok(privkey) = std::fs::read_to_string(&cert.key_path) {
+                obj["privkeyPem"] = json!(privkey);
+            }
+        }
+        out.push(obj);
+    }
+
+    let mut resp = Json(json!({
+        "apiVersion": "v1",
+        "count": out.len(),
+        "privateKeyIncluded": privkey_ok,
+        "certificates": out
+    }))
+    .into_response();
+    resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn cert_export_single(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(selector): Path<String>,
+    Query(query): Query<CertExportQuery>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let cfg = ctx.config.load();
+    let token = authenticate_cert_api_token(&cfg, &headers, peer.ip())?;
+    let privkey_ok = cfg.cert_api.allow_private_key_export && token.include_private_key;
+    let clean = selector.trim().to_ascii_lowercase();
+
+    let cert = cfg
+        .certificates
+        .iter()
+        .filter(|c| cert_allowed_for_domains(c, &token.allowed_domains))
+        .find(|c| {
+            c.id.eq_ignore_ascii_case(&clean)
+                || c.domain_names.iter().any(|d| d.eq_ignore_ascii_case(&clean) || domain_matches(d, &clean))
+        })
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Zertifikat nicht gefunden".into()))?;
+
+    if !is_safe_file_path(&cert.cert_path) || !is_safe_file_path(&cert.key_path) {
+        return Err((StatusCode::BAD_REQUEST, "Unsicherer Zertifikatspfad".into()));
+    }
+
+    let fullchain = std::fs::read_to_string(&cert.cert_path)
+        .map_err(|_| (StatusCode::NOT_FOUND, "Zertifikatsdatei auf Datenträger nicht gefunden".into()))?;
+    let format = query.format.unwrap_or_else(|| "json".into()).to_ascii_lowercase();
+    let etag_val = format!("\"{}-{}\"", hex::encode(Sha256::digest(fullchain.as_bytes())), format);
+
+    if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag_val.as_str()) {
+        return Ok(StatusCode::NOT_MODIFIED.into_response());
+    }
+
+    let mut resp = match format.as_str() {
+        "fullchain" | "cert" => (
+            [(CONTENT_TYPE, "application/x-pem-file; charset=utf-8"), (CONTENT_DISPOSITION, "inline; filename=\"fullchain.pem\"")],
+            fullchain,
+        )
+            .into_response(),
+        "privkey" | "key" => {
+            if !privkey_ok {
+                return Err((StatusCode::FORBIDDEN, "Abruf privater Schlüssel nicht erlaubt".into()));
+            }
+            let privkey = std::fs::read_to_string(&cert.key_path)
+                .map_err(|_| (StatusCode::NOT_FOUND, "Schlüsseldatei nicht gefunden".into()))?;
+            (
+                [(CONTENT_TYPE, "application/x-pem-file; charset=utf-8"), (CONTENT_DISPOSITION, "inline; filename=\"privkey.pem\"")],
+                privkey,
+            )
+                .into_response()
+        }
+        "bundle" | "combined" => {
+            if !privkey_ok {
+                return Err((StatusCode::FORBIDDEN, "Combined-Bundle nicht erlaubt".into()));
+            }
+            let privkey = std::fs::read_to_string(&cert.key_path)
+                .map_err(|_| (StatusCode::NOT_FOUND, "Schlüsseldatei nicht gefunden".into()))?;
+            (
+                [(CONTENT_TYPE, "application/x-pem-file; charset=utf-8"), (CONTENT_DISPOSITION, "inline; filename=\"bundle.pem\"")],
+                format!("{fullchain}\\n{privkey}"),
+            )
+                .into_response()
+        }
+        _ => {
+            let mut body = json!({
+                "id": cert.id,
+                "niceName": cert.nice_name,
+                "domainNames": cert.domain_names,
+                "expiresAt": cert.expires_at,
+                "fullchainPem": fullchain
+            });
+            if privkey_ok {
+                if let Ok(privkey) = std::fs::read_to_string(&cert.key_path) {
+                    body["privkeyPem"] = json!(privkey);
+                }
+            }
+            Json(body).into_response()
+        }
+    };
+
+    resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+        resp.headers_mut().insert(ETAG, hv);
+    }
+    Ok(resp)
+}
+
+async fn update_cert_api_config(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(next_api): Json<CertApiConfig>,
+) -> Result<Json<CertApiConfig>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    cfg.cert_api = next_api.clone();
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(Json(next_api))
+}
+
+async fn upsert_cert_api_token(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(tok): Json<CertApiToken>,
+) -> Result<Json<CertApiToken>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    if let Some(existing) = cfg.cert_api.tokens.iter_mut().find(|t| t.id == tok.id) {
+        *existing = tok.clone();
+    } else {
+        cfg.cert_api.tokens.push(tok.clone());
+    }
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(Json(tok))
+}
+
+async fn delete_cert_api_token(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    cfg.cert_api.tokens.retain(|t| t.id != id);
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_cert_sync_config(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(next_sync): Json<CertSyncConfig>,
+) -> Result<Json<CertSyncConfig>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    cfg.cert_sync = next_sync.clone();
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(Json(next_sync))
+}
+
+async fn upsert_cert_sync_source(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(src): Json<CertSyncSource>,
+) -> Result<Json<CertSyncSource>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    if let Some(existing) = cfg.cert_sync.sources.iter_mut().find(|s| s.id == src.id) {
+        *existing = src.clone();
+    } else {
+        cfg.cert_sync.sources.push(src.clone());
+    }
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(Json(src))
+}
+
+async fn delete_cert_sync_source(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    cfg.cert_sync.sources.retain(|s| s.id != id);
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 `;
 

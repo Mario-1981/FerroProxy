@@ -112,6 +112,16 @@ export const INITIAL_PROXY_STATE: ProxyState = {
       keyPath: '/data/certs/custom-corp/privkey.pem',
     },
   ],
+  certApi: {
+    enabled: true,
+    allowPrivateKeyExport: true,
+    allowedCidrs: [],
+    tokens: [],
+  },
+  certSync: {
+    enabled: false,
+    sources: [],
+  },
   accessLists: [
     {
       id: 'acl-vpn-admin',

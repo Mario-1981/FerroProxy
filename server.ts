@@ -13,6 +13,9 @@ import type {
   AdminSecurityKeyInfo,
   AdminUser,
   AuditEntry,
+  CertApiConfig,
+  CertApiToken,
+  CertSyncSource,
   CrowdSecConfig,
   GeoIpConfig,
   HostGeoIpMode,
@@ -83,8 +86,13 @@ const webauthnStore = new Map<string, StoredWebAuthnKey[]>();
 const webauthnChallenges = new Map<string, WebAuthnChallengeRecord>();
 const revokedTokens = new Map<string, number>(); // jti -> exp (Unix-Sekunden), automatisch bereinigt
 const authRateLimiter = new Map<string, { count: number; resetAt: number }>();
+const certExportRateLimiter = new Map<string, { count: number; resetAt: number }>();
+const certPemStore = new Map<string, { fullchainPem: string; privkeyPem: string; etag: string }>();
+const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher)
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 15;
+const CERT_EXPORT_WINDOW_MS = 60 * 1000;
+const CERT_EXPORT_MAX_REQUESTS = 90;
 let adminClaimed = false;
 
 function pruneRevokedTokens(nowSec: number): void {
@@ -133,6 +141,236 @@ function isSafePemPath(val: string): boolean {
   const trimmed = val.trim();
   if (!trimmed || trimmed.includes('..') || trimmed.includes('\0')) return false;
   return /^[A-Za-z0-9_./-]+$/.test(trimmed);
+}
+
+function isSafeEnvVarName(val: string): boolean {
+  return /^[A-Z][A-Z0-9_]{1,63}$/.test(val.trim());
+}
+
+function checkCertExportRateLimit(ip: string): { allowed: boolean; retryAfterSecs: number } {
+  const now = Date.now();
+  if (certExportRateLimiter.size > 512) {
+    for (const [k, v] of certExportRateLimiter) {
+      if (v.resetAt <= now) certExportRateLimiter.delete(k);
+    }
+  }
+  const existing = certExportRateLimiter.get(ip);
+  if (!existing || existing.resetAt <= now) {
+    certExportRateLimiter.set(ip, { count: 1, resetAt: now + CERT_EXPORT_WINDOW_MS });
+    return { allowed: true, retryAfterSecs: 0 };
+  }
+  if (existing.count >= CERT_EXPORT_MAX_REQUESTS) {
+    return { allowed: false, retryAfterSecs: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)) };
+  }
+  existing.count += 1;
+  return { allowed: true, retryAfterSecs: 0 };
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+function isSafeSyncBaseUrl(raw: string): { ok: true; normalized: string } | { ok: false; error: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.length > 512 || /[\r\n\0\s]/.test(trimmed)) {
+    return { ok: false, error: 'Bitte eine gültige http(s):// Basis-URL angeben.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Die angegebene Basis-URL ist syntaktisch ungültig.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Nur http:// oder https:// URLs sind als Remote-FerroProxy erlaubt.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'URLs mit eingebetteten Zugangsdaten sind nicht zulässig.' };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: 'Die Basis-URL darf keine Query-Parameter oder Fragmente enthalten.' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === 'metadata' ||
+    host === 'metadata.internal' ||
+    host === 'metadata.google.internal' ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('fe80:')
+  ) {
+    return { ok: false, error: 'Diese Zieladresse (Link-Local / Metadaten-Dienst) ist aus Sicherheitsgründen gesperrt.' };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, normalized: `${parsed.origin}${cleanPath}` };
+}
+
+// Minimaler ASN.1/DER X.509-v3 Generator (ECDSA P-256) für syntaktisch echte, durch OpenSSL/Postfix prüfbare PEMs
+function derLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
+}
+
+function derSequence(items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+
+function derSet(items: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(items));
+}
+
+function derInteger(buf: Buffer): Buffer {
+  const padded = buf[0] & 0x80 ? Buffer.concat([Buffer.from([0x00]), buf]) : buf;
+  return derTag(0x02, padded);
+}
+
+function derBitString(buf: Buffer): Buffer {
+  return derTag(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+}
+
+function derOid(bytes: number[]): Buffer {
+  return derTag(0x06, Buffer.from(bytes));
+}
+
+function derUtcTime(date: Date): Buffer {
+  const yy = String(date.getUTCFullYear() % 100).padStart(2, '0');
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  const hh = String(date.getUTCHours()).padStart(2, '0');
+  const mi = String(date.getUTCMinutes()).padStart(2, '0');
+  const ss = String(date.getUTCSeconds()).padStart(2, '0');
+  return derTag(0x17, Buffer.from(`${yy}${mm}${dd}${hh}${mi}${ss}Z`, 'ascii'));
+}
+
+function generateSelfSignedPemForCert(cert: TlsCertificate): {
+  fullchainPem: string;
+  privkeyPem: string;
+  etag: string;
+  fingerprint: string;
+} {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spkiDer = publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
+  const privkeyPem = (privateKey.export({ format: 'pem', type: 'pkcs8' }) as string).trim() + '\n';
+
+  const primaryDomain = (cert.domainNames[0] || 'localhost').slice(0, 64);
+  const serial = crypto.randomBytes(16);
+  serial[0] &= 0x7f;
+  if (serial[0] === 0) serial[0] = 1;
+
+  // OID 1.2.840.10045.4.3.2 = ecdsa-with-SHA256
+  const sigAlg = derSequence([derOid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
+  // OID 2.5.4.3 = commonName, OID 2.5.4.10 = organizationName
+  const name = derSequence([
+    derSet([derSequence([derOid([0x55, 0x04, 0x0a]), derTag(0x0c, Buffer.from('FerroProxy', 'utf8'))])]),
+    derSet([derSequence([derOid([0x55, 0x04, 0x03]), derTag(0x0c, Buffer.from(primaryDomain, 'utf8'))])]),
+  ]);
+
+  const notBefore = new Date(`${cert.issuedAt || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+  const notAfter = new Date(`${cert.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)}T23:59:59Z`);
+  const safeBefore = Number.isNaN(notBefore.getTime()) ? new Date() : notBefore;
+  const safeAfter = Number.isNaN(notAfter.getTime()) ? new Date(Date.now() + 90 * 86400_000) : notAfter;
+
+  // SAN extension (OID 2.5.29.17)
+  const sanEntries = (cert.domainNames.length > 0 ? cert.domainNames : ['localhost']).map((d) =>
+    derTag(0x82, Buffer.from(d, 'ascii'))
+  );
+  const sanExt = derSequence([
+    derOid([0x55, 0x1d, 0x11]),
+    derTag(0x04, derSequence(sanEntries)),
+  ]);
+  const extensions = derTag(0xa3, derSequence([sanExt]));
+
+  const tbs = derSequence([
+    derTag(0xa0, derInteger(Buffer.from([0x02]))), // v3
+    derInteger(serial),
+    sigAlg,
+    name,
+    derSequence([derUtcTime(safeBefore), derUtcTime(safeAfter)]),
+    name,
+    spkiDer,
+    extensions,
+  ]);
+
+  const signature = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derSequence([tbs, sigAlg, derBitString(signature)]);
+  const b64 = certDer.toString('base64');
+  const lines = b64.match(/.{1,64}/g) || [];
+  const fullchainPem = `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
+
+  const fpBytes = crypto.createHash('sha256').update(certDer).digest('hex').toUpperCase();
+  const fpPairs = fpBytes.slice(0, 24).match(/.{2}/g) || [];
+  const fingerprint = `SHA256:${fpPairs.join(':')}`;
+  const etag = sha256Hex(`${fullchainPem}\n${cert.expiresAt}`);
+  return { fullchainPem, privkeyPem, etag, fingerprint };
+}
+
+function ensureCertPemMaterial(cert: TlsCertificate): { fullchainPem: string; privkeyPem: string; etag: string } {
+  const existing = certPemStore.get(cert.id);
+  if (existing) return existing;
+  const generated = generateSelfSignedPemForCert(cert);
+  const entry = {
+    fullchainPem: generated.fullchainPem,
+    privkeyPem: generated.privkeyPem,
+    etag: generated.etag,
+  };
+  certPemStore.set(cert.id, entry);
+  return entry;
+}
+
+function computePemFingerprint(fullchainPem: string): string {
+  const match = fullchainPem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+  if (match) {
+    const der = Buffer.from(match[1].replace(/\s+/g, ''), 'base64');
+    if (der.length > 0) {
+      const hex = crypto.createHash('sha256').update(der).digest('hex').toUpperCase();
+      return `SHA256:${(hex.slice(0, 24).match(/.{2}/g) || []).join(':')}`;
+    }
+  }
+  const hex = sha256Hex(fullchainPem).toUpperCase();
+  return `SHA256:${(hex.slice(0, 24).match(/.{2}/g) || []).join(':')}`;
+}
+
+function certMatchesAllowedDomains(cert: TlsCertificate, allowedDomains: string[]): boolean {
+  if (!allowedDomains || allowedDomains.length === 0) return true;
+  return cert.domainNames.some((certDomain) =>
+    allowedDomains.some((allowed) => {
+      const a = allowed.trim().toLowerCase();
+      const c = certDomain.trim().toLowerCase();
+      return a === c || matchDomainPattern(a, c) || matchDomainPattern(c, a);
+    })
+  );
+}
+
+function findCertBySelector(certs: TlsCertificate[], selector: string): TlsCertificate | undefined {
+  const clean = selector.trim().toLowerCase();
+  if (!clean) return undefined;
+  const byId = certs.find((c) => c.id.toLowerCase() === clean);
+  if (byId) return byId;
+  const exactDomain = certs.find((c) => c.domainNames.some((d) => d.toLowerCase() === clean));
+  if (exactDomain) return exactDomain;
+  return certs.find((c) => c.domainNames.some((d) => matchDomainPattern(d, clean)));
 }
 
 function isValidPort(port: unknown): port is number {
@@ -2170,27 +2408,63 @@ function buildApp(): express.Express {
   });
 
   app.post('/api/v1/certificates', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    const cert = req.body as TlsCertificate;
-    if (!cert || !Array.isArray(cert.domainNames) || cert.domainNames.length === 0) {
+    const body = req.body as TlsCertificate & { fullchainPem?: string; privkeyPem?: string };
+    if (!body || !Array.isArray(body.domainNames) || body.domainNames.length === 0) {
       res.status(400).json({ error: 'Mindestens eine Domain für das Zertifikat ist erforderlich.' });
       return;
     }
-    const cleanDomains = cert.domainNames.map((d) => String(d).trim().toLowerCase()).filter(Boolean);
+    const cleanDomains = body.domainNames.map((d) => String(d).trim().toLowerCase()).filter(Boolean);
     if (cleanDomains.length === 0 || cleanDomains.some((d) => !isSafeDomainPattern(d))) {
       res.status(400).json({ error: 'Ungültige Domain im Zertifikat.' });
       return;
     }
-    if (!isSafePemPath(String(cert.certPath || '')) || !isSafePemPath(String(cert.keyPath || ''))) {
+    if (!isSafePemPath(String(body.certPath || '')) || !isSafePemPath(String(body.keyPath || ''))) {
       res.status(400).json({ error: 'Ungültiger Zertifikats- oder Schlüsselpfad (keine ".." erlaubt).' });
       return;
     }
+    const rawFullchain = typeof body.fullchainPem === 'string' ? body.fullchainPem.trim() : '';
+    const rawPrivkey = typeof body.privkeyPem === 'string' ? body.privkeyPem.trim() : '';
+    if (rawFullchain && !rawFullchain.includes('-----BEGIN CERTIFICATE-----')) {
+      res.status(400).json({ error: 'Ungültiges Fullchain-PEM: -----BEGIN CERTIFICATE----- fehlt.' });
+      return;
+    }
+    if (rawPrivkey && !/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(rawPrivkey)) {
+      res.status(400).json({ error: 'Ungültiger privater Schlüssel: PEM-Header (PRIVATE KEY) fehlt.' });
+      return;
+    }
+    const certId = String(body.id || `cert-${Date.now()}`);
     const sanitizedCert: TlsCertificate = {
-      ...cert,
-      id: String(cert.id || `cert-${Date.now()}`),
+      id: certId,
+      niceName: String(body.niceName || cleanDomains[0]).trim(),
+      provider: body.provider === 'custom' || body.provider === 'synced' ? body.provider : 'letsencrypt',
       domainNames: cleanDomains,
-      certPath: String(cert.certPath).trim(),
-      keyPath: String(cert.keyPath).trim(),
+      acmeEmail: body.acmeEmail ? String(body.acmeEmail).trim() : undefined,
+      acmeChallenge: body.acmeChallenge,
+      autoRenew: Boolean(body.autoRenew),
+      issuedAt: String(body.issuedAt || new Date().toISOString().slice(0, 10)),
+      expiresAt: String(body.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)),
+      fingerprint: rawFullchain ? computePemFingerprint(rawFullchain) : String(body.fingerprint || ''),
+      certPath: String(body.certPath).trim(),
+      keyPath: String(body.keyPath).trim(),
+      hasPemMaterial: true,
     };
+    if (rawFullchain && rawPrivkey) {
+      const fullchainNorm = `${rawFullchain}\n`;
+      const privkeyNorm = `${rawPrivkey}\n`;
+      certPemStore.set(certId, {
+        fullchainPem: fullchainNorm,
+        privkeyPem: privkeyNorm,
+        etag: sha256Hex(`${fullchainNorm}\n${sanitizedCert.expiresAt}`),
+      });
+    } else {
+      const generated = generateSelfSignedPemForCert(sanitizedCert);
+      if (!sanitizedCert.fingerprint) sanitizedCert.fingerprint = generated.fingerprint;
+      certPemStore.set(certId, {
+        fullchainPem: generated.fullchainPem,
+        privkeyPem: generated.privkeyPem,
+        etag: generated.etag,
+      });
+    }
     state.certificates = [sanitizedCert, ...state.certificates];
     appendAudit(
       req.authUser!.email,
@@ -2209,6 +2483,13 @@ function buildApp(): express.Express {
       const expires = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
       target.issuedAt = now.toISOString().slice(0, 10);
       target.expiresAt = expires.toISOString().slice(0, 10);
+      const regenerated = generateSelfSignedPemForCert(target);
+      target.fingerprint = regenerated.fingerprint;
+      certPemStore.set(target.id, {
+        fullchainPem: regenerated.fullchainPem,
+        privkeyPem: regenerated.privkeyPem,
+        etag: regenerated.etag,
+      });
       appendAudit(
         req.authUser!.email,
         req.clientIpNormalized || '127.0.0.1',
@@ -2223,11 +2504,630 @@ function buildApp(): express.Express {
   app.delete('/api/v1/certificates/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const { id } = req.params;
     state.certificates = state.certificates.filter((c) => c.id !== id);
+    certPemStore.delete(id);
     state.proxyHosts = state.proxyHosts.map((h) => (h.certificateId === id ? { ...h, certificateId: null } : h));
     state.redirectionHosts = state.redirectionHosts.map((r) =>
       r.certificateId === id ? { ...r, certificateId: null } : r
     );
     res.json(state);
+  });
+
+  // ===========================================================================
+  // Zertifikats-Verteilungs-API (Pull-API für externe Tools & Sekundär-FerroProxy)
+  // ===========================================================================
+  const authenticateCertExportRequest = (req: Request, res: Response): CertApiToken | null => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const clientIp = normalizeClientIp(req);
+    const rl = checkCertExportRateLimit(clientIp);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSecs));
+      res.status(429).json({ error: 'Zu viele Abrufe der Zertifikats-API. Bitte kurz warten.' });
+      return null;
+    }
+
+    if (!state.certApi?.enabled) {
+      res.status(403).json({ error: 'Die Zertifikats-API ist auf dieser FerroProxy-Instanz deaktiviert.' });
+      return null;
+    }
+
+    if (
+      state.certApi.allowedCidrs.length > 0 &&
+      !ipAllowedByList(clientIp, state.certApi.allowedCidrs, false)
+    ) {
+      res.status(403).json({ error: `Zugriff von ${clientIp} ist für die Zertifikats-API nicht freigegeben.` });
+      return null;
+    }
+
+    const authHeader = String(req.headers.authorization || '').trim();
+    const apiKeyHeader = String(req.headers['x-cert-api-key'] || '').trim();
+    const rawToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : apiKeyHeader;
+
+    if (!rawToken || rawToken.length < 16) {
+      res.status(401).json({ error: 'API-Token fehlt (Authorization: Bearer <token> oder X-Cert-API-Key).' });
+      return null;
+    }
+
+    const candidateHash = sha256Hex(rawToken);
+    const matched = state.certApi.tokens.find((t) => timingSafeHexEqual(t.tokenHash, candidateHash));
+    if (!matched) {
+      res.status(401).json({ error: 'Ungültiges Zertifikats-API-Token.' });
+      return null;
+    }
+    if (!matched.enabled) {
+      res.status(403).json({ error: 'Dieses Zertifikats-API-Token wurde deaktiviert.' });
+      return null;
+    }
+    if (matched.expiresAt && new Date(matched.expiresAt).getTime() < Date.now()) {
+      res.status(403).json({ error: 'Dieses Zertifikats-API-Token ist abgelaufen.' });
+      return null;
+    }
+    if (matched.allowedIps.length > 0 && !ipAllowedByList(clientIp, matched.allowedIps, false)) {
+      res.status(403).json({ error: `Dieses Token ist für Ihre IP-Adresse (${clientIp}) nicht berechtigt.` });
+      return null;
+    }
+
+    matched.lastUsedAt = new Date().toISOString();
+    return matched;
+  };
+
+  app.get('/api/v1/cert-export', (req: Request, res: Response) => {
+    const token = authenticateCertExportRequest(req, res);
+    if (!token) return;
+
+    const privateKeyAllowed = Boolean(state.certApi.allowPrivateKeyExport && token.includePrivateKey);
+    const accessible = state.certificates.filter((c) => certMatchesAllowedDomains(c, token.allowedDomains));
+    const items = accessible.map((c) => {
+      const pem = ensureCertPemMaterial(c);
+      return {
+        id: c.id,
+        niceName: c.niceName,
+        provider: c.provider,
+        domainNames: c.domainNames,
+        issuedAt: c.issuedAt,
+        expiresAt: c.expiresAt,
+        fingerprint: c.fingerprint,
+        etag: pem.etag,
+        privateKeyAllowed,
+        endpoints: {
+          json: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=json`,
+          fullchain: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=fullchain`,
+          ...(privateKeyAllowed
+            ? {
+                privkey: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=privkey`,
+                bundle: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=bundle`,
+              }
+            : {}),
+        },
+      };
+    });
+
+    res.json({
+      apiVersion: 'v1',
+      tokenName: token.name,
+      privateKeyAllowed,
+      count: items.length,
+      certificates: items,
+    });
+  });
+
+  app.get('/api/v1/cert-export/bundle/sync', (req: Request, res: Response) => {
+    const token = authenticateCertExportRequest(req, res);
+    if (!token) return;
+
+    const privateKeyAllowed = Boolean(state.certApi.allowPrivateKeyExport && token.includePrivateKey);
+    const queryDomainsRaw = typeof req.query.domains === 'string' ? req.query.domains : '';
+    const requestedFilter = queryDomainsRaw
+      .split(/[\s,;]+/)
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+
+    const accessible = state.certificates.filter(
+      (c) =>
+        certMatchesAllowedDomains(c, token.allowedDomains) &&
+        (requestedFilter.length === 0 || certMatchesAllowedDomains(c, requestedFilter))
+    );
+
+    const payloadCerts = accessible.map((c) => {
+      const pem = ensureCertPemMaterial(c);
+      return {
+        id: c.id,
+        niceName: c.niceName,
+        provider: c.provider,
+        domainNames: c.domainNames,
+        issuedAt: c.issuedAt,
+        expiresAt: c.expiresAt,
+        fingerprint: c.fingerprint,
+        etag: pem.etag,
+        fullchainPem: pem.fullchainPem,
+        ...(privateKeyAllowed ? { privkeyPem: pem.privkeyPem } : {}),
+      };
+    });
+
+    const bundleEtag = `"${sha256Hex(payloadCerts.map((c) => c.etag).join('|'))}"`;
+    res.setHeader('ETag', bundleEtag);
+    if (String(req.headers['if-none-match'] || '').trim() === bundleEtag) {
+      res.status(304).end();
+      return;
+    }
+
+    res.json({
+      apiVersion: 'v1',
+      syncedAt: new Date().toISOString(),
+      privateKeyIncluded: privateKeyAllowed,
+      count: payloadCerts.length,
+      certificates: payloadCerts,
+    });
+  });
+
+  app.get('/api/v1/cert-export/:selector', (req: Request, res: Response) => {
+    const token = authenticateCertExportRequest(req, res);
+    if (!token) return;
+
+    const accessible = state.certificates.filter((c) => certMatchesAllowedDomains(c, token.allowedDomains));
+    const cert = findCertBySelector(accessible, String(req.params.selector || ''));
+    if (!cert) {
+      res.status(404).json({ error: 'Zertifikat nicht gefunden oder nicht für dieses Token freigegeben.' });
+      return;
+    }
+
+    const pem = ensureCertPemMaterial(cert);
+    const privateKeyAllowed = Boolean(state.certApi.allowPrivateKeyExport && token.includePrivateKey);
+    const format = String(req.query.format || 'json').trim().toLowerCase();
+    const etagHeader = `"${pem.etag}-${format}"`;
+
+    res.setHeader('ETag', etagHeader);
+    if (String(req.headers['if-none-match'] || '').trim() === etagHeader) {
+      res.status(304).end();
+      return;
+    }
+
+    const safeSlug = (cert.domainNames[0] || cert.id).replace(/[^a-z0-9.-]/gi, '_');
+
+    if (format === 'fullchain' || format === 'cert') {
+      res.setHeader('Content-Type', 'application/x-pem-file; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="${safeSlug}-fullchain.pem"`);
+      res.send(pem.fullchainPem);
+      return;
+    }
+
+    if (format === 'privkey' || format === 'key') {
+      if (!privateKeyAllowed) {
+        res.status(403).json({ error: 'Der Abruf privater Schlüssel ist für dieses Token oder global deaktiviert.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/x-pem-file; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="${safeSlug}-privkey.pem"`);
+      res.send(pem.privkeyPem);
+      return;
+    }
+
+    if (format === 'bundle' || format === 'combined') {
+      if (!privateKeyAllowed) {
+        res.status(403).json({ error: 'Combined-Bundle enthält den privaten Schlüssel und ist für dieses Token gesperrt.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/x-pem-file; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="${safeSlug}-bundle.pem"`);
+      res.send(`${pem.fullchainPem}\n${pem.privkeyPem}`);
+      return;
+    }
+
+    if (format !== 'json') {
+      res.status(400).json({ error: 'Unbekanntes Format. Erlaubt: json, fullchain, privkey, bundle.' });
+      return;
+    }
+
+    res.json({
+      id: cert.id,
+      niceName: cert.niceName,
+      provider: cert.provider,
+      domainNames: cert.domainNames,
+      issuedAt: cert.issuedAt,
+      expiresAt: cert.expiresAt,
+      fingerprint: cert.fingerprint,
+      etag: pem.etag,
+      fullchainPem: pem.fullchainPem,
+      ...(privateKeyAllowed ? { privkeyPem: pem.privkeyPem } : {}),
+    });
+  });
+
+  // ===========================================================================
+  // Admin-Verwaltung für Zertifikats-API (Tokens & Einstellungen)
+  // ===========================================================================
+  app.put('/api/v1/cert-api/config', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const incoming = req.body as Partial<CertApiConfig>;
+    const cleanCidrs = Array.isArray(incoming.allowedCidrs)
+      ? incoming.allowedCidrs.map((c) => String(c).trim()).filter(Boolean)
+      : state.certApi.allowedCidrs;
+    state.certApi = {
+      ...state.certApi,
+      enabled: Boolean(incoming.enabled),
+      allowPrivateKeyExport: incoming.allowPrivateKeyExport !== false,
+      allowedCidrs: cleanCidrs,
+    };
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      state.certApi.enabled ? 'Zertifikats-API aktualisiert' : 'Zertifikats-API deaktiviert',
+      'Zertifikat',
+      `PrivKey-Export: ${state.certApi.allowPrivateKeyExport ? 'Ja' : 'Nein'}`
+    );
+    res.json(state);
+  });
+
+  app.post('/api/v1/cert-api/tokens', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const body = req.body as {
+      name?: string;
+      allowedDomains?: string[];
+      allowedIps?: string[];
+      includePrivateKey?: boolean;
+      expiresInDays?: number;
+    };
+    const name = String(body.name || '').trim();
+    if (!name || name.length > 80) {
+      res.status(400).json({ error: 'Bitte einen gültigen Namen für das API-Token angeben (1–80 Zeichen).' });
+      return;
+    }
+    const allowedDomains = Array.isArray(body.allowedDomains)
+      ? body.allowedDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (allowedDomains.some((d) => !isSafeDomainPattern(d))) {
+      res.status(400).json({ error: 'Ungültiges Domain-Muster in der Token-Freigabe.' });
+      return;
+    }
+    const allowedIps = Array.isArray(body.allowedIps)
+      ? body.allowedIps.map((ip) => String(ip).trim()).filter(Boolean)
+      : [];
+
+    const plaintextToken = `fp_cert_${crypto.randomBytes(32).toString('base64url')}`;
+    const tokenHash = sha256Hex(plaintextToken);
+    const tokenPrefix = `${plaintextToken.slice(0, 14)}…`;
+    const now = new Date();
+    const days = Number(body.expiresInDays);
+    const expiresAt =
+      Number.isFinite(days) && days > 0
+        ? new Date(now.getTime() + Math.min(3650, days) * 86400_000).toISOString().slice(0, 10)
+        : undefined;
+
+    const newToken: CertApiToken = {
+      id: `ctok-${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      tokenPrefix,
+      tokenHash,
+      allowedDomains,
+      allowedIps,
+      includePrivateKey: body.includePrivateKey !== false,
+      enabled: true,
+      createdAt: now.toISOString().slice(0, 10),
+      expiresAt,
+    };
+
+    state.certApi.tokens = [newToken, ...state.certApi.tokens];
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      'Zertifikats-API-Token erstellt',
+      'Zertifikat',
+      `${name} (${allowedDomains.length > 0 ? allowedDomains.join(', ') : 'Alle Domains'})`
+    );
+    res.json({ state, token: newToken, plaintextToken });
+  });
+
+  app.post('/api/v1/cert-api/tokens/:id/toggle', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const target = state.certApi.tokens.find((t) => t.id === req.params.id);
+    if (target) {
+      target.enabled = !target.enabled;
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        target.enabled ? 'Zertifikats-API-Token aktiviert' : 'Zertifikats-API-Token deaktiviert',
+        'Zertifikat',
+        target.name
+      );
+    }
+    res.json(state);
+  });
+
+  app.delete('/api/v1/cert-api/tokens/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const target = state.certApi.tokens.find((t) => t.id === req.params.id);
+    state.certApi.tokens = state.certApi.tokens.filter((t) => t.id !== req.params.id);
+    if (target) {
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        'Zertifikats-API-Token widerrufen',
+        'Zertifikat',
+        target.name
+      );
+    }
+    res.json(state);
+  });
+
+  // ===========================================================================
+  // FerroProxy-zu-FerroProxy Zertifikats-Sync (Client / Sekundär-Knoten)
+  // ===========================================================================
+  app.put('/api/v1/cert-sync/config', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const incoming = req.body as { enabled?: boolean };
+    state.certSync.enabled = Boolean(incoming.enabled);
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      state.certSync.enabled ? 'FerroProxy-Cert-Sync aktiviert' : 'FerroProxy-Cert-Sync deaktiviert',
+      'Zertifikat',
+      `${state.certSync.sources.length} Remote-Hub(s)`
+    );
+    res.json(state);
+  });
+
+  app.post('/api/v1/cert-sync/sources', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const body = req.body as Partial<CertSyncSource> & { token?: string };
+    const name = String(body.name || '').trim();
+    if (!name || name.length > 80) {
+      res.status(400).json({ error: 'Bitte einen Namen für die Remote-FerroProxy-Quelle angeben.' });
+      return;
+    }
+
+    const urlCheck = isSafeSyncBaseUrl(String(body.baseUrl || ''));
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.error });
+      return;
+    }
+
+    const tokenEnv = String(body.tokenEnv || 'FERROPROXY_CERT_SYNC_TOKEN').trim().toUpperCase();
+    if (!isSafeEnvVarName(tokenEnv)) {
+      res.status(400).json({
+        error: 'Ungültiger Umgebungsvariablen-Name (nur Großbuchstaben, Ziffern und Unterstrich, z. B. FERROPROXY_SYNC_TOKEN).',
+      });
+      return;
+    }
+
+    const targetDir = String(body.targetDir || '/data/certs/synced').trim();
+    if (!isSafePemPath(targetDir)) {
+      res.status(400).json({ error: 'Ungültiges Zielverzeichnis (keine ".." erlaubt).' });
+      return;
+    }
+
+    const domainFilter = Array.isArray(body.domainFilter)
+      ? body.domainFilter.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (domainFilter.some((d) => !isSafeDomainPattern(d))) {
+      res.status(400).json({ error: 'Ungültige Domain im Synchronisations-Filter.' });
+      return;
+    }
+
+    const syncIntervalMins = Math.min(1440, Math.max(5, Number(body.syncIntervalMins) || 60));
+    const existing = body.id ? state.certSync.sources.find((s) => s.id === body.id) : undefined;
+    const sourceId = existing ? existing.id : `csync-${crypto.randomBytes(6).toString('hex')}`;
+
+    const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+    if (rawToken) {
+      certSyncTokenStore.set(sourceId, rawToken);
+    }
+    const hasToken = certSyncTokenStore.has(sourceId) || Boolean(process.env[tokenEnv]);
+
+    const nextSource: CertSyncSource = {
+      id: sourceId,
+      name,
+      baseUrl: urlCheck.normalized,
+      tokenEnv,
+      hasToken,
+      domainFilter,
+      syncIntervalMins,
+      targetDir,
+      allowSelfSignedTls: Boolean(body.allowSelfSignedTls),
+      enabled: body.enabled !== false,
+      lastSyncAt: existing?.lastSyncAt,
+      lastSyncStatus: existing?.lastSyncStatus || 'idle',
+      lastSyncMessage: existing?.lastSyncMessage,
+      syncedCount: existing?.syncedCount || 0,
+    };
+
+    if (existing) {
+      state.certSync.sources = state.certSync.sources.map((s) => (s.id === sourceId ? nextSource : s));
+    } else {
+      state.certSync.sources = [nextSource, ...state.certSync.sources];
+      state.certSync.enabled = true;
+    }
+
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      existing ? 'FerroProxy-Sync-Quelle aktualisiert' : 'FerroProxy-Sync-Quelle hinzugefügt',
+      'Zertifikat',
+      `${name} (${urlCheck.normalized})`
+    );
+    res.json(state);
+  });
+
+  app.post('/api/v1/cert-sync/sources/:id/toggle', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const target = state.certSync.sources.find((s) => s.id === req.params.id);
+    if (target) {
+      target.enabled = !target.enabled;
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        target.enabled ? 'FerroProxy-Sync-Quelle aktiviert' : 'FerroProxy-Sync-Quelle deaktiviert',
+        'Zertifikat',
+        target.name
+      );
+    }
+    res.json(state);
+  });
+
+  app.delete('/api/v1/cert-sync/sources/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const target = state.certSync.sources.find((s) => s.id === req.params.id);
+    state.certSync.sources = state.certSync.sources.filter((s) => s.id !== req.params.id);
+    certSyncTokenStore.delete(req.params.id);
+    if (target) {
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        'FerroProxy-Sync-Quelle gelöscht',
+        'Zertifikat',
+        target.name
+      );
+    }
+    res.json(state);
+  });
+
+  app.post('/api/v1/cert-sync/sources/:id/run', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    const source = state.certSync.sources.find((s) => s.id === req.params.id);
+    if (!source) {
+      res.status(404).json({ error: 'Sync-Quelle nicht gefunden.' });
+      return;
+    }
+
+    const urlCheck = isSafeSyncBaseUrl(source.baseUrl);
+    if (!urlCheck.ok) {
+      source.lastSyncAt = new Date().toISOString();
+      source.lastSyncStatus = 'error';
+      source.lastSyncMessage = urlCheck.error;
+      res.status(400).json({ error: urlCheck.error, state });
+      return;
+    }
+
+    const bearerToken = certSyncTokenStore.get(source.id) || (process.env[source.tokenEnv] || '').trim();
+    if (!bearerToken) {
+      const msg = `Kein API-Token hinterlegt (weder in der Quelle gespeichert noch über ${source.tokenEnv} gesetzt).`;
+      source.lastSyncAt = new Date().toISOString();
+      source.lastSyncStatus = 'error';
+      source.lastSyncMessage = msg;
+      res.status(400).json({ error: msg, state });
+      return;
+    }
+
+    const syncUrl = new URL(`${urlCheck.normalized}/api/v1/cert-export/bundle/sync`);
+    if (source.domainFilter.length > 0) {
+      syncUrl.searchParams.set('domains', source.domainFilter.join(','));
+    }
+
+    try {
+      const response = await fetch(syncUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          Accept: 'application/json',
+          'User-Agent': 'FerroProxy-CertSync/1.0',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!response.ok) {
+        let errDetail = `HTTP ${response.status}`;
+        try {
+          const errJson = (await response.json()) as { error?: string };
+          if (errJson?.error) errDetail = `${errDetail}: ${errJson.error}`;
+        } catch {
+          // ignore non-JSON body
+        }
+        source.lastSyncAt = new Date().toISOString();
+        source.lastSyncStatus = 'error';
+        source.lastSyncMessage = errDetail;
+        res.status(502).json({ error: `Remote-FerroProxy antwortete mit ${errDetail}`, state });
+        return;
+      }
+
+      const payload = (await response.json()) as {
+        certificates?: Array<{
+          id?: string;
+          niceName?: string;
+          domainNames?: string[];
+          issuedAt?: string;
+          expiresAt?: string;
+          fingerprint?: string;
+          etag?: string;
+          fullchainPem?: string;
+          privkeyPem?: string;
+        }>;
+      };
+
+      const incomingCerts = Array.isArray(payload.certificates) ? payload.certificates : [];
+      let syncedCount = 0;
+
+      for (const item of incomingCerts) {
+        const domains = Array.isArray(item.domainNames)
+          ? item.domainNames.map((d) => String(d).trim().toLowerCase()).filter((d) => isSafeDomainPattern(d))
+          : [];
+        if (domains.length === 0) continue;
+
+        const fullchainPem = typeof item.fullchainPem === 'string' ? item.fullchainPem.trim() : '';
+        const privkeyPem = typeof item.privkeyPem === 'string' ? item.privkeyPem.trim() : '';
+        if (!fullchainPem.includes('-----BEGIN CERTIFICATE-----')) continue;
+
+        const slug = domains[0].replace(/[^a-z0-9.-]/gi, '_');
+        const syncedId = `cert-sync-${source.id.slice(-6)}-${String(item.id || slug).replace(/[^a-z0-9_-]/gi, '')}`;
+        const baseDir = source.targetDir.replace(/\/+$/, '');
+        const certPath = `${baseDir}/${slug}/fullchain.pem`;
+        const keyPath = `${baseDir}/${slug}/privkey.pem`;
+        if (!isSafePemPath(certPath) || !isSafePemPath(keyPath)) continue;
+
+        const nextCert: TlsCertificate = {
+          id: syncedId,
+          niceName: `${item.niceName || domains[0]} (Sync: ${source.name})`,
+          provider: 'synced',
+          domainNames: domains,
+          autoRenew: false,
+          issuedAt: String(item.issuedAt || new Date().toISOString().slice(0, 10)),
+          expiresAt: String(item.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)),
+          fingerprint: item.fingerprint ? String(item.fingerprint) : computePemFingerprint(fullchainPem),
+          certPath,
+          keyPath,
+          syncedFromSourceId: source.id,
+          syncedFromName: source.name,
+          hasPemMaterial: Boolean(privkeyPem),
+        };
+
+        const fullchainNorm = `${fullchainPem}\n`;
+        const privkeyNorm = privkeyPem ? `${privkeyPem}\n` : '';
+        certPemStore.set(syncedId, {
+          fullchainPem: fullchainNorm,
+          privkeyPem: privkeyNorm,
+          etag: String(item.etag || sha256Hex(`${fullchainNorm}\n${nextCert.expiresAt}`)),
+        });
+
+        const existingIdx = state.certificates.findIndex((c) => c.id === syncedId);
+        if (existingIdx >= 0) {
+          state.certificates[existingIdx] = nextCert;
+        } else {
+          state.certificates = [nextCert, ...state.certificates];
+        }
+        syncedCount += 1;
+      }
+
+      source.lastSyncAt = new Date().toISOString();
+      source.lastSyncStatus = 'ok';
+      source.syncedCount = syncedCount;
+      source.lastSyncMessage =
+        syncedCount > 0
+          ? `${syncedCount} Zertifikat${syncedCount === 1 ? '' : 'e'} erfolgreich übernommen.`
+          : 'Verbindung OK, aber keine passenden Zertifikate gefunden.';
+
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        'FerroProxy-Zertifikate synchronisiert',
+        'Zertifikat',
+        `${source.name} (${syncedCount} Zertifikate)`
+      );
+      res.json({
+        state,
+        syncedCount,
+        status: source.lastSyncStatus,
+        message: source.lastSyncMessage,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Verbindung zum Remote-FerroProxy fehlgeschlagen.';
+      source.lastSyncAt = new Date().toISOString();
+      source.lastSyncStatus = 'error';
+      source.lastSyncMessage = msg;
+      res.status(502).json({ error: `Sync fehlgeschlagen: ${msg}`, state });
+    }
   });
 
   app.post('/api/v1/access-lists', requireAdminAuth, (req: AuthedRequest, res: Response) => {
@@ -2731,6 +3631,8 @@ function buildApp(): express.Express {
 
   app.post('/api/v1/reset', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const fresh = cloneInitialState();
+    certPemStore.clear();
+    certSyncTokenStore.clear();
     state = {
       ...fresh,
       users: state.users,

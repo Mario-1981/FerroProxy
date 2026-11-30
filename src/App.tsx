@@ -7,6 +7,7 @@ import type {
   AccessList,
   AdminSecurityConfig,
   AdminUser,
+  CertApiConfig,
   CrowdSecConfig,
   GeoIpConfig,
   NavSection,
@@ -17,6 +18,11 @@ import type {
   TlsCertificate,
   WellKnownEntry,
 } from './types/proxy';
+import type {
+  CertCreatePayload,
+  CreateCertTokenPayload,
+  SaveCertSyncSourcePayload,
+} from './components/CertificatesView';
 
 // On-Demand Code-Splitting: sekundäre Ansichten & 120KB Rust-Quellcode-Bundle erst bei Bedarf laden
 const ProxyHostsView = lazy(() =>
@@ -294,9 +300,13 @@ export default function App() {
     await apiRequest(`/api/v1/well-known/${encodeURIComponent(id)}/toggle`, 'POST');
   };
 
-  const handleSaveCertificate = async (cert: TlsCertificate) => {
+  const handleSaveCertificate = async (cert: CertCreatePayload): Promise<string | null> => {
     const res = await apiRequest('/api/v1/certificates', 'POST', cert);
-    if (res.ok) showToast(`Zertifikat „${cert.niceName}“ hinterlegt`);
+    if (res.ok) {
+      showToast(`Zertifikat „${cert.niceName}“ hinterlegt`);
+      return null;
+    }
+    return res.error || 'Zertifikat konnte nicht gespeichert werden.';
   };
 
   const handleDeleteCertificate = async (id: string) => {
@@ -307,6 +317,101 @@ export default function App() {
   const handleRenewCertificate = async (id: string) => {
     const res = await apiRequest(`/api/v1/certificates/${encodeURIComponent(id)}/renew`, 'POST');
     if (res.ok) showToast('Zertifikat um 90 Tage verlängert');
+  };
+
+  const handleSaveCertApiConfig = async (
+    cfg: Pick<CertApiConfig, 'enabled' | 'allowPrivateKeyExport' | 'allowedCidrs'>
+  ): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/cert-api/config', 'PUT', cfg);
+    if (res.ok) {
+      showToast('Zertifikats-API gespeichert');
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleCreateCertApiToken = async (
+    payload: CreateCertTokenPayload
+  ): Promise<{ ok: boolean; error?: string; plaintextToken?: string; state?: ProxyState }> => {
+    try {
+      const response = await fetch('/api/v1/cert-api/tokens', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        return { ok: false, error: data.error || 'Token konnte nicht erzeugt werden.' };
+      }
+      if (data.state) setState(data.state as ProxyState);
+      showToast(`API-Token „${payload.name}“ erstellt`);
+      return { ok: true, plaintextToken: data.plaintextToken, state: data.state };
+    } catch {
+      return { ok: false, error: 'Verbindung zum Server fehlgeschlagen.' };
+    }
+  };
+
+  const handleToggleCertApiToken = async (id: string) => {
+    await apiRequest(`/api/v1/cert-api/tokens/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleDeleteCertApiToken = async (id: string) => {
+    const res = await apiRequest(`/api/v1/cert-api/tokens/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('API-Token widerrufen');
+  };
+
+  const handleToggleCertSyncEnabled = async (enabled: boolean): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/cert-sync/config', 'PUT', { enabled });
+    if (res.ok) {
+      showToast(enabled ? 'FerroProxy-Cert-Sync aktiviert' : 'FerroProxy-Cert-Sync pausiert');
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleSaveCertSyncSource = async (
+    payload: SaveCertSyncSourcePayload
+  ): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/cert-sync/sources', 'POST', payload);
+    if (res.ok) {
+      showToast(`Remote-FerroProxy „${payload.name}“ gespeichert`);
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleToggleCertSyncSource = async (id: string) => {
+    await apiRequest(`/api/v1/cert-sync/sources/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleDeleteCertSyncSource = async (id: string) => {
+    const res = await apiRequest(`/api/v1/cert-sync/sources/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) showToast('Remote-FerroProxy entfernt');
+  };
+
+  const handleRunCertSyncSource = async (
+    id: string
+  ): Promise<{ ok: boolean; message?: string; error?: string }> => {
+    try {
+      const response = await fetch(`/api/v1/cert-sync/sources/${encodeURIComponent(id)}/run`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = await response.json();
+      if (data.state) setState(data.state as ProxyState);
+      if (!response.ok) {
+        return { ok: false, error: data.error || 'Synchronisation fehlgeschlagen.' };
+      }
+      showToast(data.message || 'Zertifikate synchronisiert');
+      return { ok: true, message: data.message };
+    } catch {
+      return { ok: false, error: 'Verbindung zum Server fehlgeschlagen.' };
+    }
   };
 
   const handleSaveAccessList = async (acl: AccessList) => {
@@ -536,10 +641,28 @@ export default function App() {
             {activeSection === 'certificates' && (
               <CertificatesView
                 certificates={state.certificates}
+                certApi={
+                  state.certApi || {
+                    enabled: true,
+                    allowPrivateKeyExport: true,
+                    allowedCidrs: [],
+                    tokens: [],
+                  }
+                }
+                certSync={state.certSync || { enabled: false, sources: [] }}
                 hosts={state.proxyHosts}
-                onSave={(c) => void handleSaveCertificate(c)}
+                onSave={handleSaveCertificate}
                 onDelete={(id) => void handleDeleteCertificate(id)}
                 onRenew={(id) => void handleRenewCertificate(id)}
+                onSaveCertApiConfig={handleSaveCertApiConfig}
+                onCreateCertApiToken={handleCreateCertApiToken}
+                onToggleCertApiToken={(id) => void handleToggleCertApiToken(id)}
+                onDeleteCertApiToken={(id) => void handleDeleteCertApiToken(id)}
+                onToggleCertSyncEnabled={handleToggleCertSyncEnabled}
+                onSaveCertSyncSource={handleSaveCertSyncSource}
+                onToggleCertSyncSource={(id) => void handleToggleCertSyncSource(id)}
+                onDeleteCertSyncSource={(id) => void handleDeleteCertSyncSource(id)}
+                onRunCertSyncSource={handleRunCertSyncSource}
               />
             )}
             {activeSection === 'access' && (
