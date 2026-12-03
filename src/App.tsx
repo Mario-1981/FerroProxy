@@ -9,6 +9,7 @@ import type {
   AdminUser,
   CertApiConfig,
   CrowdSecConfig,
+  DefaultPageConfig,
   GeoIpConfig,
   NavSection,
   ProxyHost,
@@ -36,6 +37,9 @@ const StreamsView = lazy(() =>
 );
 const WellKnownView = lazy(() =>
   import('./components/WellKnownView').then((m) => ({ default: m.WellKnownView }))
+);
+const DefaultPageView = lazy(() =>
+  import('./components/DefaultPageView').then((m) => ({ default: m.DefaultPageView }))
 );
 const CertificatesView = lazy(() =>
   import('./components/CertificatesView').then((m) => ({ default: m.CertificatesView }))
@@ -67,6 +71,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   redirections: 'Weiterleitungen',
   streams: 'TCP/UDP-Streams',
   'well-known': 'Custom .well-known',
+  'default-page': 'Default-Seite (Fallback)',
   certificates: 'SSL-Zertifikate',
   access: 'Zugriffslisten',
   crowdsec: 'CrowdSec Bouncer',
@@ -298,6 +303,21 @@ export default function App() {
 
   const handleToggleWellKnown = async (id: string) => {
     await apiRequest(`/api/v1/well-known/${encodeURIComponent(id)}/toggle`, 'POST');
+  };
+
+  const handleSaveDefaultPage = async (cfg: DefaultPageConfig): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/default-page', 'PUT', cfg);
+    if (res.ok) {
+      showToast(
+        cfg.mode === 'redirect'
+          ? 'Default-Seite (Weiterleitung) gespeichert'
+          : cfg.mode === 'html'
+            ? 'Default-Seite (HTML) gespeichert'
+            : 'Default-Seite auf Standard 404 gesetzt'
+      );
+      return null;
+    }
+    return res.error || 'Default-Seite konnte nicht gespeichert werden.';
   };
 
   const handleSaveCertificate = async (cert: CertCreatePayload): Promise<string | null> => {
@@ -636,6 +656,25 @@ export default function App() {
                 onSave={handleSaveWellKnown}
                 onDelete={(id) => void handleDeleteWellKnown(id)}
                 onToggle={(id) => void handleToggleWellKnown(id)}
+              />
+            )}
+            {activeSection === 'default-page' && (
+              <DefaultPageView
+                defaultPage={
+                  state.defaultPage || {
+                    mode: 'not_found',
+                    scope: 'all_unmatched',
+                    redirectUrl: '',
+                    redirectCode: 302,
+                    preservePath: false,
+                    htmlStatusCode: 404,
+                    htmlContent: '',
+                  }
+                }
+                proxyHosts={state.proxyHosts}
+                redirectionHosts={state.redirectionHosts}
+                certificates={state.certificates}
+                onSave={handleSaveDefaultPage}
               />
             )}
             {activeSection === 'certificates' && (

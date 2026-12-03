@@ -34,13 +34,22 @@ export interface TraceStage {
 export interface TraceResult {
   httpStatus: number;
   statusText: string;
-  outcome: 'proxied' | 'redirected' | 'blocked' | 'not_found' | 'websocket' | 'challenge' | 'well_known';
+  outcome:
+    | 'proxied'
+    | 'redirected'
+    | 'blocked'
+    | 'not_found'
+    | 'websocket'
+    | 'challenge'
+    | 'well_known'
+    | 'default_page';
   upstreamUrl: string | null;
   matchedCertificate: TlsCertificate | null;
   matchedHost: ProxyHost | null;
   matchedRedirection: RedirectionHost | null;
   matchedWellKnown?: WellKnownEntry | null;
   responseBodyPreview?: string;
+  responseIsHtml?: boolean;
   stages: TraceStage[];
   forwardedHeaders: Record<string, string>;
   responseHeaders: Record<string, string>;
@@ -66,6 +75,46 @@ function matchDomain(pattern: string, host: string): boolean {
     return h.endsWith(suffix) && h.length > suffix.length;
   }
   return false;
+}
+
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function extractApexZone(domain: string): string | null {
+  const clean = domain.trim().toLowerCase().split(':')[0].replace(/^\*\./, '');
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length < 2) return null;
+  if (/^\d+$/.test(parts[parts.length - 1])) return null;
+  return parts.slice(-2).join('.');
+}
+
+function collectKnownZones(state: ProxyState): Set<string> {
+  const zones = new Set<string>();
+  for (const h of state.proxyHosts) {
+    for (const d of h.domainNames) {
+      const z = extractApexZone(d);
+      if (z) zones.add(z);
+    }
+  }
+  for (const r of state.redirectionHosts) {
+    for (const d of r.domainNames) {
+      const z = extractApexZone(d);
+      if (z) zones.add(z);
+    }
+  }
+  for (const c of state.certificates) {
+    for (const d of c.domainNames) {
+      const z = extractApexZone(d);
+      if (z) zones.add(z);
+    }
+  }
+  return zones;
 }
 
 function ipv4ToInt(ip: string): number | null {
@@ -598,11 +647,108 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
   );
 
   if (!matchedHost) {
+    const dp = state.defaultPage;
+    const knownZones = collectKnownZones(state);
+    const hostWithoutPort = cleanHost.split(':')[0];
+    const matchedZone = Array.from(knownZones).find(
+      (z) => hostWithoutPort === z || hostWithoutPort.endsWith(`.${z}`)
+    );
+    const isApexOfKnownZone = Boolean(matchedZone && hostWithoutPort === matchedZone);
+    const inScope =
+      dp &&
+      dp.mode !== 'not_found' &&
+      (dp.scope === 'all_unmatched' || Boolean(matchedZone));
+
+    const matchReason = isApexOfKnownZone
+      ? `Hauptdomain „${hostWithoutPort}“ ohne eigenen Host (nur Subdomains vergeben)`
+      : matchedZone
+        ? `Nicht vergebene Subdomain unter „${matchedZone}“`
+        : `Nicht vergebener Host „${hostWithoutPort}“`;
+
+    if (inScope && dp.mode === 'redirect' && dp.redirectUrl.trim()) {
+      const baseTarget = dp.redirectUrl.trim().replace(/\/+$/, '');
+      const safePath = `/${normalizedPath.replace(/^\/+/, '').replace(/[\r\n\0]/g, '')}`;
+      const location = dp.preservePath ? `${baseTarget}${safePath}` : dp.redirectUrl.trim();
+      const statusText =
+        dp.redirectCode === 301
+          ? 'Moved Permanently (Default-Seite)'
+          : dp.redirectCode === 302
+            ? 'Found (Default-Seite)'
+            : dp.redirectCode === 307
+              ? 'Temporary Redirect (Default-Seite)'
+              : 'Permanent Redirect (Default-Seite)';
+      stages.push({
+        step: '3. Default-Seite (Externe Weiterleitung)',
+        module: 'src/proxy.rs',
+        status: 'redirect',
+        detail: `${matchReason} → HTTP ${dp.redirectCode} Weiterleitung nach ${location}`,
+      });
+      return {
+        httpStatus: dp.redirectCode,
+        statusText,
+        outcome: 'redirected',
+        upstreamUrl: location,
+        matchedCertificate: matchedCert,
+        matchedHost: null,
+        matchedRedirection: null,
+        stages,
+        forwardedHeaders: {},
+        responseHeaders: {
+          Server: 'FerroProxy/Rust',
+          Location: location,
+          'Cache-Control': 'no-cache',
+        },
+      };
+    }
+
+    if (inScope && dp.mode === 'html') {
+      const renderedHtml = (dp.htmlContent || '')
+        .replace(/\{\{host\}\}/g, escapeHtmlText(hostWithoutPort))
+        .replace(/\{\{path\}\}/g, escapeHtmlText(normalizedPath));
+      const statusLabelMap: Record<number, string> = {
+        200: 'OK (Default-Seite)',
+        404: 'Not Found (Default-Seite)',
+        410: 'Gone (Default-Seite)',
+        451: 'Unavailable For Legal Reasons (Default-Seite)',
+        503: 'Service Unavailable (Default-Seite)',
+      };
+      stages.push({
+        step: '3. Default-Seite (Eigenes HTML)',
+        module: 'src/proxy.rs',
+        status: 'pass',
+        detail: `${matchReason} → Eigene HTML-Default-Seite mit HTTP ${dp.htmlStatusCode} ausgeliefert`,
+      });
+      return {
+        httpStatus: dp.htmlStatusCode,
+        statusText: statusLabelMap[dp.htmlStatusCode] || 'Default-Seite',
+        outcome: 'default_page',
+        upstreamUrl: null,
+        matchedCertificate: matchedCert,
+        matchedHost: null,
+        matchedRedirection: null,
+        responseBodyPreview: renderedHtml,
+        responseIsHtml: true,
+        stages,
+        forwardedHeaders: {},
+        responseHeaders: {
+          Server: 'FerroProxy/Rust',
+          'Content-Type': 'text/html; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'X-Frame-Options': 'SAMEORIGIN',
+          'Cache-Control': 'no-cache',
+        },
+      };
+    }
+
     stages.push({
       step: '3. Host-Router',
       module: 'src/proxy.rs',
       status: 'blocked',
-      detail: `Kein aktiver Proxy-Host für „${cleanHost}“ konfiguriert → 404 Not Found`,
+      detail:
+        dp && dp.mode !== 'not_found' && dp.scope === 'known_zones_only'
+          ? `Host „${hostWithoutPort}“ gehört zu keiner bekannten Zone → 404 Not Found`
+          : `Kein aktiver Proxy-Host für „${cleanHost}“ konfiguriert → 404 Not Found`,
     });
     return {
       httpStatus: 404,

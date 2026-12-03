@@ -440,6 +440,39 @@ export const INITIAL_PROXY_STATE: ProxyState = {
       createdAt: '2026-10-20',
     },
   ],
+  defaultPage: {
+    mode: 'html',
+    scope: 'all_unmatched',
+    redirectUrl: 'https://app.meinedomain.de',
+    redirectCode: 302,
+    preservePath: false,
+    htmlStatusCode: 404,
+    htmlContent: `<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FerroProxy — Domain nicht zugewiesen</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    .card { max-width: 520px; width: 100%; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 32px; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
+    .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #fdba74; background: rgba(234,88,12,.18); padding: 4px 10px; border-radius: 6px; margin-bottom: 14px; }
+    h1 { margin: 0 0 10px; font-size: 22px; color: #f8fafc; }
+    p { margin: 0 0 16px; line-height: 1.6; color: #cbd5e1; font-size: 14px; }
+    code { font-family: ui-monospace, SFMono-Regular, monospace; background: #0f172a; color: #fb923c; padding: 2px 6px; border-radius: 5px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">FerroProxy Default-Seite</div>
+    <h1>Für diese Adresse ist kein Dienst hinterlegt</h1>
+    <p>Die aufgerufene Domain <code>{{host}}</code> ist aktuell keinem aktiven Proxy-Host zugeordnet.</p>
+    <p>Bitte prüfe die Adresse oder wende dich an den Administrator.</p>
+  </main>
+</body>
+</html>`,
+  },
   auditLog: [
     {
       id: 'a1',

@@ -298,6 +298,20 @@ export interface WellKnownEntry {
   createdAt: string;
 }
 
+export type DefaultPageMode = 'html' | 'redirect' | 'not_found';
+export type DefaultPageScope = 'all_unmatched' | 'known_zones_only';
+export type DefaultPageHtmlStatus = 200 | 404 | 410 | 451 | 503;
+
+export interface DefaultPageConfig {
+  mode: DefaultPageMode;
+  scope: DefaultPageScope;
+  redirectUrl: string;
+  redirectCode: RedirectCode;
+  preservePath: boolean;
+  htmlStatusCode: DefaultPageHtmlStatus;
+  htmlContent: string;
+}
+
 export interface AuditEntry {
   id: string;
   timestamp: string;
@@ -309,6 +323,7 @@ export interface AuditEntry {
     | 'Weiterleitung'
     | 'Stream'
     | 'Well-Known'
+    | 'Default-Seite'
     | 'Zertifikat'
     | 'Zugriffsliste'
     | 'Benutzer'
@@ -331,6 +346,7 @@ export interface ProxyState {
   redirectionHosts: RedirectionHost[];
   streams: StreamRule[];
   wellKnownEntries: WellKnownEntry[];
+  defaultPage: DefaultPageConfig;
   certificates: TlsCertificate[];
   certApi: CertApiConfig;
   certSync: CertSyncConfig;
@@ -344,6 +360,7 @@ export type NavSection =
   | 'redirections'
   | 'streams'
   | 'well-known'
+  | 'default-page'
   | 'certificates'
   | 'access'
   | 'crowdsec'

@@ -721,6 +721,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub well_known: Vec<WellKnownEntry>,
     #[serde(default)]
+    pub default_page: DefaultPageConfig,
+    #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
     #[serde(default)]
     pub cert_api: CertApiConfig,
@@ -1234,12 +1236,47 @@ pub struct WellKnownEntry {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DefaultPageConfig {
+    #[serde(default = "default_page_mode")]
+    pub mode: String, // "html" | "redirect" | "not_found"
+    #[serde(default = "default_page_scope")]
+    pub scope: String, // "all_unmatched" | "known_zones_only"
+    #[serde(default)]
+    pub redirect_url: String,
+    #[serde(default = "default_well_known_redirect_code")]
+    pub redirect_code: u16,
+    #[serde(default)]
+    pub preserve_path: bool,
+    #[serde(default = "default_page_html_status")]
+    pub html_status_code: u16,
+    #[serde(default)]
+    pub html_content: String,
+}
+
+impl Default for DefaultPageConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_page_mode(),
+            scope: default_page_scope(),
+            redirect_url: String::new(),
+            redirect_code: 302,
+            preserve_path: false,
+            html_status_code: 404,
+            html_content: String::new(),
+        }
+    }
+}
+
 fn default_true() -> bool { true }
 fn default_auth_mode() -> String { "basic".to_string() }
 fn default_well_known_mode() -> String { "inline".to_string() }
 fn default_well_known_ct() -> String { "text/plain; charset=utf-8".to_string() }
 fn default_well_known_redirect_code() -> u16 { 302 }
 fn default_well_known_cache() -> u64 { 3600 }
+fn default_page_mode() -> String { "not_found".to_string() }
+fn default_page_scope() -> String { "all_unmatched".to_string() }
+fn default_page_html_status() -> u16 { 404 }
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -1251,6 +1288,7 @@ impl Default for AppConfig {
             redirection_hosts: Vec::new(),
             streams: Vec::new(),
             well_known: Vec::new(),
+            default_page: DefaultPageConfig::default(),
             certificates: Vec::new(),
             cert_api: CertApiConfig::default(),
             cert_sync: CertSyncConfig::default(),
@@ -1509,17 +1547,15 @@ pub async fn handle_request(
         return Ok(redirect_response(status, &target));
     }
 
-    // Proxy-Host auflösen
+    // Proxy-Host auflösen — nicht vergebene Subdomains & Hauptdomains an Default-Seite übergeben
     let Some(host_cfg) = cfg
         .proxy_hosts
         .iter()
         .find(|h| h.enabled && h.domain_names.iter().any(|d| domain_matches(d, &clean_host)))
         .cloned()
     else {
-        return Ok(text_response(
-            StatusCode::NOT_FOUND,
-            "404 Not Found — Kein passender Proxy-Host konfiguriert.",
-        ));
+        let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        return Ok(build_default_page_response(&cfg, &clean_host, pq, req.method()));
     };
 
     // Force SSL -> 301 Redirect auf HTTPS
@@ -1985,6 +2021,133 @@ fn build_well_known_response(entry: &WellKnownEntry, method: &http::Method) -> R
         .header(http::header::CONTENT_TYPE, ct)
         .body(body)
         .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Well-Known Fehler"))
+}
+
+fn extract_apex_zone(domain: &str) -> Option<String> {
+    let clean = domain
+        .trim()
+        .to_ascii_lowercase()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("*.")
+        .to_string();
+    let parts: Vec<&str> = clean.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 || parts.last().is_some_and(|p| p.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
+}
+
+fn host_in_known_zones(cfg: &AppConfig, clean_host: &str) -> bool {
+    let check_domain = |d: &str| {
+        if let Some(zone) = extract_apex_zone(d) {
+            return clean_host == zone || clean_host.ends_with(&format!(".{zone}"));
+        }
+        false
+    };
+    cfg.proxy_hosts.iter().any(|h| h.domain_names.iter().any(|d| check_domain(d)))
+        || cfg.redirection_hosts.iter().any(|r| r.domain_names.iter().any(|d| check_domain(d)))
+        || cfg.certificates.iter().any(|c| c.domain_names.iter().any(|d| check_domain(d)))
+}
+
+fn escape_html_placeholder(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_default_page_response(
+    cfg: &AppConfig,
+    clean_host: &str,
+    path_and_query: &str,
+    method: &http::Method,
+) -> Response<ProxyBody> {
+    let dp = &cfg.default_page;
+    if dp.mode == "not_found" {
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "404 Not Found — Kein passender Proxy-Host konfiguriert.",
+        );
+    }
+    if dp.scope == "known_zones_only" && !host_in_known_zones(cfg, clean_host) {
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "404 Not Found — Kein passender Proxy-Host konfiguriert.",
+        );
+    }
+
+    if dp.mode == "redirect" {
+        let base = dp.redirect_url.trim();
+        let valid_url = !base.is_empty()
+            && base.len() <= 1024
+            && !base.chars().any(|c| c.is_control() || c.is_whitespace())
+            && (base.starts_with("https://") || base.starts_with("http://"));
+        if valid_url {
+            let target = if dp.preserve_path {
+                let clean_pq: String = path_and_query
+                    .trim_start_matches('/')
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                format!("{}/{}", base.trim_end_matches('/'), clean_pq)
+            } else {
+                base.to_string()
+            };
+            let status = match dp.redirect_code {
+                301 => StatusCode::MOVED_PERMANENTLY,
+                307 => StatusCode::TEMPORARY_REDIRECT,
+                308 => StatusCode::PERMANENT_REDIRECT,
+                _ => StatusCode::FOUND,
+            };
+            return redirect_response(status, &target);
+        }
+    }
+
+    if dp.mode == "html" && !dp.html_content.trim().is_empty() {
+        let status = match dp.html_status_code {
+            200 => StatusCode::OK,
+            410 => StatusCode::GONE,
+            451 => StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            503 => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::NOT_FOUND,
+        };
+        let rendered = dp
+            .html_content
+            .replace("{{host}}", &escape_html_placeholder(clean_host))
+            .replace("{{path}}", &escape_html_placeholder(path_and_query));
+        let body = if *method == http::Method::HEAD {
+            Empty::<Bytes>::new().map_err(|never| match never {}).boxed()
+        } else {
+            Full::new(Bytes::from(rendered))
+                .map_err(|never| match never {})
+                .boxed()
+        };
+        return Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(http::header::CACHE_CONTROL, "no-cache")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Referrer-Policy", "no-referrer")
+            .header("X-Frame-Options", "SAMEORIGIN")
+            .header("Server", "FerroProxy/Rust")
+            .body(body)
+            .unwrap_or_else(|_| text_response(StatusCode::NOT_FOUND, "404 Not Found"));
+    }
+
+    text_response(
+        StatusCode::NOT_FOUND,
+        "404 Not Found — Kein passender Proxy-Host konfiguriert.",
+    )
 }
 `;
 
@@ -3749,8 +3912,8 @@ use crate::auth::{
 };
 use crate::config::{
     AccessList, AdminSecurityConfig, AdminUser, AppConfig, CertApiConfig, CertApiToken,
-    CertSyncConfig, CertSyncSource, CrowdSecConfig, GeoIpConfig, ProxyHost, RedirectionHost,
-    StreamRule, TlsCertificate, WellKnownEntry, domain_matches, is_safe_file_path,
+    CertSyncConfig, CertSyncSource, CrowdSecConfig, DefaultPageConfig, GeoIpConfig, ProxyHost,
+    RedirectionHost, StreamRule, TlsCertificate, WellKnownEntry, domain_matches, is_safe_file_path,
     is_safe_well_known_content_type, normalize_well_known_path,
 };
 use crate::proxy::ProxyContext;
@@ -3832,6 +3995,7 @@ pub async fn serve_admin_api(addr: SocketAddr, ctx: Arc<ProxyContext>) -> Result
         .route("/api/v1/streams", get(list_streams).post(upsert_stream))
         .route("/api/v1/well-known", get(list_well_known).post(upsert_well_known))
         .route("/api/v1/well-known/{id}", delete(delete_well_known))
+        .route("/api/v1/default-page", put(update_default_page))
         .route("/api/v1/certificates", get(list_certificates).post(upsert_certificate))
         .route("/api/v1/cert-export", get(cert_export_list))
         .route("/api/v1/cert-export/bundle/sync", get(cert_export_bundle_sync))
@@ -4413,6 +4577,33 @@ async fn delete_well_known(
     cfg.well_known.retain(|w| w.id != id);
     apply_and_persist(&ctx, cfg).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_default_page(
+    State(ctx): State<Arc<ProxyContext>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(next_dp): Json<DefaultPageConfig>,
+) -> Result<Json<DefaultPageConfig>, (StatusCode, String)> {
+    let _write_guard = ctx.config_write_lock.lock().await;
+    let mut cfg = (**ctx.config.load()).clone();
+    authorize_admin_request(&cfg, &ctx.jwt_signer, &headers, peer.ip())?;
+    if next_dp.mode == "redirect" {
+        let u = next_dp.redirect_url.trim();
+        let valid = !u.is_empty()
+            && u.len() <= 1024
+            && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+            && (u.starts_with("https://") || u.starts_with("http://"));
+        if !valid {
+            return Err((StatusCode::BAD_REQUEST, "Ungültige Weiterleitungs-URL".into()));
+        }
+    }
+    if next_dp.html_content.len() > 262_144 {
+        return Err((StatusCode::BAD_REQUEST, "HTML-Inhalt darf maximal 256 KB groß sein".into()));
+    }
+    cfg.default_page = next_dp.clone();
+    apply_and_persist(&ctx, cfg).await?;
+    Ok(Json(next_dp))
 }
 
 async fn list_certificates(

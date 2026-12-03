@@ -66,6 +66,15 @@ export function generateFerroProxyToml(state: ProxyState): string {
     `inject_country_header = ${state.geoIp.injectCountryHeader}`,
     `country_header_name = "${escapeToml(state.geoIp.countryHeaderName)}"`,
     '',
+    '[default_page]',
+    `mode = "${state.defaultPage?.mode || 'not_found'}"`,
+    `scope = "${state.defaultPage?.scope || 'all_unmatched'}"`,
+    `redirect_url = "${escapeToml(state.defaultPage?.redirectUrl || '')}"`,
+    `redirect_code = ${state.defaultPage?.redirectCode || 302}`,
+    `preserve_path = ${Boolean(state.defaultPage?.preservePath)}`,
+    `html_status_code = ${state.defaultPage?.htmlStatusCode || 404}`,
+    `html_content = "${escapeToml(state.defaultPage?.htmlContent || '')}"`,
+    '',
   ];
 
   // Admin-Konten (einfach 1..N Admins inkl. 2FA: TOTP via Env & USB-Sicherheitsschlüssel)

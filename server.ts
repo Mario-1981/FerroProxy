@@ -17,6 +17,8 @@ import type {
   CertApiToken,
   CertSyncSource,
   CrowdSecConfig,
+  DefaultPageConfig,
+  DefaultPageHtmlStatus,
   GeoIpConfig,
   HostGeoIpMode,
   ProxyHost,
@@ -2404,6 +2406,101 @@ function buildApp(): express.Express {
         `/.well-known/${target.path}`
       );
     }
+    res.json(state);
+  });
+
+  app.put('/api/v1/default-page', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const incoming = req.body as Partial<DefaultPageConfig>;
+    const validModes = new Set(['html', 'redirect', 'not_found']);
+    const mode =
+      typeof incoming.mode === 'string' && validModes.has(incoming.mode)
+        ? (incoming.mode as DefaultPageConfig['mode'])
+        : 'not_found';
+
+    const scope: DefaultPageConfig['scope'] =
+      incoming.scope === 'known_zones_only' ? 'known_zones_only' : 'all_unmatched';
+
+    const redirectUrl = String(incoming.redirectUrl || '').trim();
+    if (mode === 'redirect') {
+      if (!redirectUrl || redirectUrl.length > 1024 || /[\r\n\0\s]/.test(redirectUrl)) {
+        res.status(400).json({ error: 'Bitte eine gültige Ziel-URL (http:// oder https://) angeben.' });
+        return;
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(redirectUrl);
+      } catch {
+        res.status(400).json({ error: 'Die angegebene Weiterleitungs-URL ist syntaktisch ungültig.' });
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        res.status(400).json({ error: 'Als Weiterleitungsziel sind nur http:// und https:// URLs erlaubt.' });
+        return;
+      }
+      if (parsed.username || parsed.password) {
+        res.status(400).json({ error: 'Zugangsdaten in der Weiterleitungs-URL sind nicht zulässig.' });
+        return;
+      }
+    } else if (redirectUrl) {
+      if (redirectUrl.length > 1024 || /[\r\n\0\s]/.test(redirectUrl)) {
+        res.status(400).json({ error: 'Ungültige Weiterleitungs-URL.' });
+        return;
+      }
+      try {
+        const parsed = new URL(redirectUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          res.status(400).json({ error: 'Nur http:// oder https:// URLs sind als Ziel erlaubt.' });
+          return;
+        }
+      } catch {
+        res.status(400).json({ error: 'Die Weiterleitungs-URL ist ungültig.' });
+        return;
+      }
+    }
+
+    const validRedirectCodes = new Set([301, 302, 307, 308]);
+    const redirectCode = (
+      validRedirectCodes.has(Number(incoming.redirectCode)) ? Number(incoming.redirectCode) : 302
+    ) as DefaultPageConfig['redirectCode'];
+
+    const validHtmlStatuses = new Set<number>([200, 404, 410, 451, 503]);
+    const htmlStatusCode = (
+      validHtmlStatuses.has(Number(incoming.htmlStatusCode)) ? Number(incoming.htmlStatusCode) : 404
+    ) as DefaultPageHtmlStatus;
+
+    const htmlContent = String(incoming.htmlContent ?? '');
+    if (Buffer.byteLength(htmlContent, 'utf8') > 256 * 1024) {
+      res.status(400).json({ error: 'Der HTML-Inhalt darf maximal 256 KB groß sein.' });
+      return;
+    }
+    if (mode === 'html' && htmlContent.trim().length === 0) {
+      res.status(400).json({ error: 'Bitte HTML-Inhalt für die Default-Seite eingeben.' });
+      return;
+    }
+
+    state.defaultPage = {
+      mode,
+      scope,
+      redirectUrl,
+      redirectCode,
+      preservePath: Boolean(incoming.preservePath),
+      htmlStatusCode,
+      htmlContent,
+    };
+
+    const targetLabel =
+      mode === 'redirect'
+        ? `Weiterleitung (${redirectCode}) → ${redirectUrl}`
+        : mode === 'html'
+          ? `Eigenes HTML (HTTP ${htmlStatusCode})`
+          : 'Standard 404';
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      'Default-Seite aktualisiert',
+      'Default-Seite',
+      `${targetLabel} · ${scope === 'known_zones_only' ? 'Bekannte Zonen' : 'Alle nicht vergebenen Hosts'}`
+    );
     res.json(state);
   });
 
