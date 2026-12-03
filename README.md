@@ -30,6 +30,7 @@
 - **Weiterleitungen & Layer-4-Streams:** HTTP-Redirects (`301`/`302`/`307`/`308`, optional mit Pfaderhalt) sowie TCP-/UDP-Stream-Forwarding.
 - **Konfigurierbare Default-Seite (Fallback):** Fängt nicht vergebene Subdomains sowie unkonfigurierte Hauptdomains ab — wahlweise als **externe Weiterleitung**, **eigene HTML-Seite** (inkl. `{{host}}`-/`{{path}}`-Platzhaltern, Vorlagen und isolierter Live-Vorschau) oder **Standard-404** (global oder begrenzt auf bekannte Domain-Zonen).
 - **Custom `/.well-known/*`-Einträge:** Beliebige statische Einträge (z. B. `security.txt`, ACME-Challenges, Apple/Android App-Links, OIDC/Matrix) pro Domain oder global, optional mit Sicherheits-Bypass.
+- **Installierbare Web-App (PWA):** Vollständig für **iPhone, iPad und Android** eingerichtet (Web App Manifest, Apple-Touch- & Maskable-Icons, Service Worker, In-App-Installationsdialog und Offline-Erkennung).
 - **Interaktiver Routing-Tester:** Simuliert eingehende Anfragen Schritt für Schritt durch TLS/SNI, `.well-known`, IP-/GeoIP-/CrowdSec-Regeln, Zugriffslisten, PoW und Fallback-Routing.
 
 ### TLS, Zertifikats-API & Cluster-Sync
@@ -70,26 +71,80 @@ docker run -d \
 
 Anschließend ist die Web-Oberfläche unter `http://<server-ip>:3000` erreichbar. Beim ersten Aufruf führt ein Assistent durch die Einrichtung des ersten Admin-Kontos.
 
-> **Hinweis zu privaten Repositories:** Solange das GitHub-Repository bzw. das GHCR-Paket privat ist, ist vor dem `docker pull` eine Anmeldung bei `ghcr.io` mit einem GitHub Personal Access Token (`read:packages`) erforderlich:
-> ```bash
-> echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-benutzername> --password-stdin
-> ```
-
 ---
 
 ## Docker Compose (All-in-One)
 
-Die im Repository enthaltene `docker-compose.yml` startet den gehärteten All-in-One-Container (Non-Root UID `10001`, Read-Only-Dateisystem, `tini`, integrierter Healthcheck):
+Für den dauerhaften Betrieb empfiehlt sich der Einsatz mit **Docker Compose**. Der All-in-One-Container läuft gehärtet als Non-Root-Benutzer (`UID 10001`), mit schreibgeschütztem Root-Dateisystem, `tini` und integriertem Healthcheck.
+
+### 1. Verzeichnis anlegen und `.env` erzeugen
 
 ```bash
-# 1. Geheimen JWT-Schlüssel erzeugen und in .env hinterlegen
-echo "FERROPROXY_JWT_SECRET=$(openssl rand -hex 32)" > .env
+mkdir -p ferroproxy/data && cd ferroproxy
 
-# 2. Container bauen und starten
-docker compose up -d --build
+cat <<EOF > .env
+PORT=3000
+TZ=Europe/Berlin
+FERROPROXY_JWT_SECRET=$(openssl rand -hex 32)
+EOF
 ```
 
-Wenn statt eines lokalen Builds direkt das Image aus GHCR genutzt werden soll, kann in der `docker-compose.yml` einfach `image: ghcr.io/mario-1981/ferroproxy:latest` verwendet werden.
+> **Tipp:** Über `PORT=81` (oder ein entsprechendes Port-Mapping wie `81:3000`) lässt sich die Web-Oberfläche auch auf Port `81` oder einem anderen Wunschport betreiben.
+
+### 2. `docker-compose.yml` anlegen
+
+```yaml
+services:
+  ferroproxy:
+    image: ghcr.io/mario-1981/ferroproxy:latest
+    container_name: ferroproxy
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 192m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
+    volumes:
+      - ./data:/data
+    tmpfs:
+      - /tmp:size=16m
+    environment:
+      - NODE_ENV=production
+      - PORT=${PORT:-3000}
+      - TZ=${TZ:-Europe/Berlin}
+      - FERROPROXY_JWT_SECRET=${FERROPROXY_JWT_SECRET:?Bitte FERROPROXY_JWT_SECRET setzen}
+      # Optional: Admin-Konto fest vorgeben (leer = Erst-Setup über Web-UI)
+      - FERROPROXY_ADMIN_EMAIL=${FERROPROXY_ADMIN_EMAIL:-}
+      - FERROPROXY_ADMIN_PASSWORD=${FERROPROXY_ADMIN_PASSWORD:-}
+      # Notfall-Wiederherstellung (nach 2FA-Reset wieder auf false setzen)
+      - FERROPROXY_DISABLE_2FA=${FERROPROXY_DISABLE_2FA:-false}
+      - FERROPROXY_DISABLE_2FA_EMAIL=${FERROPROXY_DISABLE_2FA_EMAIL:-}
+```
+
+### 3. Container starten & aktualisieren
+
+```bash
+# Starten
+docker compose up -d
+
+# Logs prüfen
+docker compose logs -f ferroproxy
+
+# Auf die neueste Version aktualisieren
+docker compose pull && docker compose up -d
+```
+
+**Aus dem geklonten Repository lokal bauen:**
+
+```bash
+echo "FERROPROXY_JWT_SECRET=$(openssl rand -hex 32)" > .env
+docker compose up -d --build
+```
 
 ### Persistente Verzeichnisse unter `/data`
 

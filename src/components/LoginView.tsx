@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowLeft, KeyRound, Lock, Moon, Shield, Smartphone, Sun, UserPlus } from 'lucide-react';
 import type { AdminUser, ProxyState } from '../types/proxy';
+import { PWAInstallButton } from './PWAInstallButton';
 import {
   authenticateSecurityKey,
   isWebAuthnSupported,
@@ -243,13 +244,16 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </span>
         </div>
 
-        <button
-          onClick={onToggleDark}
-          aria-label={darkMode ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
-          className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
-        >
-          {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-2">
+          <PWAInstallButton />
+          <button
+            onClick={onToggleDark}
+            aria-label={darkMode ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
+            className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+          >
+            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
       </header>
 
       {/* Main Split Layout */}

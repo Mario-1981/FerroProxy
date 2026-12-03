@@ -3821,6 +3821,15 @@ export class ErrorOverlay {}
         index: false,
         maxAge: '365d',
         immutable: true,
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'sw.js' || base === 'registerSW.js' || base === 'manifest.webmanifest') {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+          if (base === 'manifest.webmanifest') {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          }
+        },
       })
     );
     app.get('*', (_req, res) => {

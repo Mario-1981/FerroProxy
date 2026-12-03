@@ -1,7 +1,9 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Download, Menu, Moon, RotateCcw, Sun } from 'lucide-react';
 import { LoginView } from './components/LoginView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { OverviewView } from './components/OverviewView';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { Sidebar } from './components/Sidebar';
 import type {
   AccessList,
@@ -108,6 +110,10 @@ export default function App() {
     const root = document.documentElement;
     if (darkMode) root.classList.add('dark');
     else root.classList.remove('dark');
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', darkMode ? '#0f172a' : '#ffffff');
+    }
     try {
       localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
     } catch {
@@ -233,14 +239,17 @@ export default function App() {
 
   if (!authToken || !currentUser || !state) {
     return (
-      <LoginView
-        needsBootstrap={needsBootstrap}
-        clientIp={clientIp}
-        enforceIpAllowlist={enforceIpAllowlist}
-        darkMode={darkMode}
-        onToggleDark={() => setDarkMode((d) => !d)}
-        onAuthenticated={handleAuthenticated}
-      />
+      <>
+        <LoginView
+          needsBootstrap={needsBootstrap}
+          clientIp={clientIp}
+          enforceIpAllowlist={enforceIpAllowlist}
+          darkMode={darkMode}
+          onToggleDark={() => setDarkMode((d) => !d)}
+          onAuthenticated={handleAuthenticated}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -579,6 +588,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
             <button
               onClick={() => void handleResetDefaults()}
               title="Beispielrouten wiederherstellen"
@@ -743,6 +753,8 @@ export default function App() {
           </Suspense>
         </main>
       </div>
+
+      <OfflineIndicator />
 
       {toast && (
         <div
