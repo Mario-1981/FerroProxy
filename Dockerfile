@@ -42,7 +42,8 @@ FROM alpine:3.24 AS runtime
 
 LABEL org.opencontainers.image.title="FerroProxy All-in-One" \
       org.opencontainers.image.description="Leichtgewichtiger Reverse Proxy Manager (Web-UI, Admin-API, 2FA, .well-known & Rust-Export) auf Alpine 3.24" \
-      org.opencontainers.image.base.name="alpine:3.24"
+      org.opencontainers.image.base.name="alpine:3.24" \
+      org.opencontainers.image.licenses="MIT"
 
 RUN apk add --no-cache \
       nodejs \

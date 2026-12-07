@@ -3,6 +3,7 @@
 [![Docker Build & Publish](https://github.com/Mario-1981/FerroProxy/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Mario-1981/FerroProxy/actions/workflows/docker-publish.yml)
 [![Base Image: Alpine 3.24](https://img.shields.io/badge/base-alpine%203.24-0D597F?logo=alpinelinux&logoColor=white)](https://alpinelinux.org/)
 [![Multi-Arch: amd64 | arm64](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-2563EB)](#docker-compose-all-in-one)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16A34A)](LICENSE)
 
 **FerroProxy** ist ein sicherheitsorientierter, ressourcenschonender Reverse Proxy Manager mit deutschsprachiger Web-Oberfläche, gehärteter Admin-API, Zertifikatsverteilung für externe Systeme sowie direktem Export als **TOML-Konfiguration** und **natives Rust-Projekt** (Tokio, Hyper, Rustls, Axum).
 
@@ -20,6 +21,7 @@
 - [Ressourcenbedarf](#ressourcenbedarf)
 - [Lokale Entwicklung](#lokale-entwicklung)
 - [GitHub Actions CI/CD](#github-actions-cicd)
+- [Lizenz](#lizenz)
 
 ---
 
@@ -273,3 +275,10 @@ Der Workflow [`.github/workflows/docker-publish.yml`](.github/workflows/docker-p
 - **Git-Tags (`v*.*.*`):** veröffentlicht zusätzlich SemVer-Tags (`:1.2.3`, `:1.2`, `:1`).
 - **Pull Requests:** führt einen Test-Build (`linux/amd64`) ohne Push aus.
 - **Manueller Start (`workflow_dispatch`):** erlaubt die gezielte Auswahl der Ziel-Architekturen.
+
+---
+
+## Lizenz
+
+Dieses Projekt steht unter der **MIT-Lizenz** – siehe [LICENSE](LICENSE) für Details.
+
