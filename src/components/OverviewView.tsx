@@ -354,12 +354,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
                 <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
                   <span>Konfiguration</span>
-                  <span className="font-mono">
+                  <span
+                    className={`font-mono ${
+                      proxyStatus.persistenceError ? 'text-amber-700 dark:text-amber-400 font-medium' : ''
+                    }`}
+                  >
                     {proxyStatus.persistenceActive && proxyStatus.dataDir
                       ? `${proxyStatus.dataDir}/config`
                       : 'Temporär (RAM)'}
                   </span>
                 </div>
+                {proxyStatus.persistenceError && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400 px-1">
+                    {proxyStatus.persistenceError}
+                  </p>
+                )}
               </div>
             )}
 

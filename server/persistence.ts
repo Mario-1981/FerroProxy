@@ -23,6 +23,7 @@ export interface PersistedAuthData {
 export class PersistenceManager {
   public readonly dataDir: string | null;
   private active = false;
+  private initError: string | null = null;
 
   constructor(dataDirOverride?: string | null) {
     const raw =
@@ -41,14 +42,24 @@ export class PersistenceManager {
         fs.mkdirSync(certsDir, { recursive: true, mode: 0o750 });
         fs.accessSync(configDir, fs.constants.W_OK);
         this.active = true;
-      } catch {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
         this.active = false;
+        this.initError =
+          code === 'EACCES' || code === 'EROFS'
+            ? `Keine Schreibrechte in ${this.dataDir} (UID 10001). Auf dem Host ausführen: sudo chown -R 10001:10001 ./data`
+            : `Datenverzeichnis ${this.dataDir} nicht beschreibbar: ${(err as Error).message}`;
+        console.warn(`[FerroProxy] WARNUNG: ${this.initError}`);
       }
     }
   }
 
   public isActive(): boolean {
     return this.active;
+  }
+
+  public getError(): string | null {
+    return this.initError;
   }
 
   private resolveInside(...segments: string[]): string {

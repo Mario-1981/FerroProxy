@@ -377,6 +377,7 @@ export interface ProxyRuntimeStatus {
   loadedTlsDomains: number;
   hasFallbackCert: boolean;
   persistenceActive: boolean;
+  persistenceError: string | null;
   dataDir: string | null;
   totalProxiedRequests: number;
 }

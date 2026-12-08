@@ -12,8 +12,10 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
-    security_opt:
-      - no-new-privileges:true
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
     ports:
       - "${FERROPROXY_HTTP_PORT:-80}:${FERROPROXY_HTTP_PORT:-80}"
       - "${FERROPROXY_HTTPS_PORT:-443}:${FERROPROXY_HTTPS_PORT:-443}"
@@ -26,6 +28,8 @@ services:
       - NODE_ENV=production
       - PORT=${PORT:-3000}
       - TZ=${TZ:-Europe/Berlin}
+      - PUID=${PUID:-10001}
+      - PGID=${PGID:-10001}
       - FERROPROXY_PROXY_ENABLED=${FERROPROXY_PROXY_ENABLED:-true}
       - FERROPROXY_HTTP_PORT=${FERROPROXY_HTTP_PORT:-80}
       - FERROPROXY_HTTPS_PORT=${FERROPROXY_HTTPS_PORT:-443}

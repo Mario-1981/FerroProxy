@@ -2079,13 +2079,13 @@ function buildApp(): express.Express {
   });
 
   app.get('/api/v1/proxy/status', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
-    res.json(proxyEngine.getStatus(persistence.isActive()));
+    res.json(proxyEngine.getStatus(persistence.isActive(), persistence.getError()));
   });
 
   app.post('/api/v1/proxy/reload', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
     persistAll();
     await proxyEngine.syncFromState(state, certPemStore);
-    res.json(proxyEngine.getStatus(persistence.isActive()));
+    res.json(proxyEngine.getStatus(persistence.isActive(), persistence.getError()));
   });
 
   app.put('/api/v1/ports', requireAdminAuth, async (req: AuthedRequest, res: Response) => {

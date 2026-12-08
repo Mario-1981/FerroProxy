@@ -49,6 +49,7 @@ LABEL org.opencontainers.image.title="FerroProxy All-in-One" \
 RUN apk add --no-cache \
       nodejs \
       openssl \
+      su-exec \
       ca-certificates \
       tzdata \
       tini \
@@ -70,6 +71,8 @@ COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV NODE_ENV=production \
     PORT=3000 \
     TZ=Europe/Berlin \
+    PUID=10001 \
+    PGID=10001 \
     FERROPROXY_DATA_DIR=/data \
     FERROPROXY_PROXY_ENABLED=true \
     FERROPROXY_HTTP_PORT=80 \
@@ -77,8 +80,6 @@ ENV NODE_ENV=production \
 
 EXPOSE 80 443 3000
 VOLUME ["/data"]
-
-USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD node -e "const p=process.env.PORT||3000;fetch('http://127.0.0.1:'+p+'/api/v1/auth/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

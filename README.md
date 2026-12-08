@@ -59,7 +59,10 @@ docker run -d \
   --read-only \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
-  --security-opt no-new-privileges:true \
+  --cap-add CHOWN \
+  --cap-add SETUID \
+  --cap-add SETGID \
+  --cap-add DAC_OVERRIDE \
   --tmpfs /tmp:size=16m \
   -p 80:80 \
   -p 443:443 \
@@ -108,8 +111,10 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
-    security_opt:
-      - no-new-privileges:true
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
     ports:
       - "${FERROPROXY_HTTP_PORT:-80}:${FERROPROXY_HTTP_PORT:-80}"
       - "${FERROPROXY_HTTPS_PORT:-443}:${FERROPROXY_HTTPS_PORT:-443}"
@@ -122,6 +127,8 @@ services:
       - NODE_ENV=production
       - PORT=${PORT:-3000}
       - TZ=${TZ:-Europe/Berlin}
+      - PUID=${PUID:-10001}
+      - PGID=${PGID:-10001}
       - FERROPROXY_PROXY_ENABLED=true
       - FERROPROXY_HTTP_PORT=${FERROPROXY_HTTP_PORT:-80}
       - FERROPROXY_HTTPS_PORT=${FERROPROXY_HTTPS_PORT:-443}
@@ -174,6 +181,7 @@ docker compose up -d --build
 | `FERROPROXY_HTTP_PORT` | Nein | `80` | Initialer HTTP-Listener-Port des Reverse Proxys |
 | `FERROPROXY_HTTPS_PORT` | Nein | `443` | Initialer HTTPS/TLS-SNI-Listener-Port des Reverse Proxys |
 | `TZ` | Nein | `Europe/Berlin` | Zeitzone für Zeitstempel und Audit-Logs |
+| `PUID` / `PGID` | Nein | `10001` | Benutzer-/Gruppen-ID für den eigentlichen Prozess & automatische `/data`-Rechte |
 | `FERROPROXY_DATA_DIR` | Nein | `/data` | Basisverzeichnis für persistente Daten im Container |
 | `FERROPROXY_JWT_SECRET` | **Ja (Prod)** | *(zufällig)* | Geheimer Schlüssel zum Signieren von Admin-Sessions (mind. 32 Byte empfohlen, z. B. `openssl rand -hex 32`) |
 | `FERROPROXY_ADMIN_EMAIL` | Nein | *(leer)* | Optional: E-Mail-Adresse des initialen Admin-Kontos (überspringt das UI-Erst-Setup) |

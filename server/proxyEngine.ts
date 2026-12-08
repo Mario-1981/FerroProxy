@@ -1264,7 +1264,7 @@ export class LiveProxyEngine {
     upstreamSocket.on('close', teardown);
   }
 
-  public getStatus(persistenceActive: boolean): ProxyRuntimeStatus {
+  public getStatus(persistenceActive: boolean, persistenceError: string | null = null): ProxyRuntimeStatus {
     return {
       enabled: this.enabled,
       http: { ...this.httpStatus },
@@ -1273,6 +1273,7 @@ export class LiveProxyEngine {
       loadedTlsDomains: this.sniContexts.size,
       hasFallbackCert: this.fallbackContext !== null,
       persistenceActive,
+      persistenceError,
       dataDir: this.dataDir,
       totalProxiedRequests: this.totalProxiedRequests,
     };
