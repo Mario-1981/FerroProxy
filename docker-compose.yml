@@ -7,7 +7,7 @@ services:
     container_name: ferroproxy
     restart: unless-stopped
     read_only: true
-    mem_limit: 192m
+    mem_limit: 512m
     cap_drop:
       - ALL
     cap_add:
@@ -26,6 +26,7 @@ services:
       - /tmp:size=16m
     environment:
       - NODE_ENV=production
+      - NODE_OPTIONS=--max-old-space-size=384
       - PORT=${PORT:-3000}
       - TZ=${TZ:-Europe/Berlin}
       - PUID=${PUID:-10001}

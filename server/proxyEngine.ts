@@ -44,9 +44,9 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 
 const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|map|json)$/i;
-const MAX_CACHE_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MB
-const MAX_CACHE_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MB
-const MAX_CACHE_ENTRIES = 500;
+const MAX_CACHE_TOTAL_BYTES = 24 * 1024 * 1024; // 24 MB
+const MAX_CACHE_ENTRY_BYTES = 1 * 1024 * 1024; // 1 MB
+const MAX_CACHE_ENTRIES = 250;
 
 interface CachedAssetEntry {
   statusCode: number;

@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-import { Menu, Moon, RotateCcw, Sun } from 'lucide-react';
+import { Menu, Moon, Sun } from 'lucide-react';
 import { LoginView } from './components/LoginView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { OverviewView } from './components/OverviewView';
@@ -590,11 +590,6 @@ export default function App() {
     }
   };
 
-  const handleResetDefaults = async () => {
-    const res = await apiRequest('/api/v1/reset', 'POST');
-    if (res.ok) showToast('Beispielrouten wiederhergestellt');
-  };
-
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <Sidebar
@@ -643,16 +638,6 @@ export default function App() {
 
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
-            {!requires2faSetup && (
-              <button
-                onClick={() => void handleResetDefaults()}
-                title="Beispielrouten wiederherstellen"
-                aria-label="Beispielrouten wiederherstellen"
-                className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-            )}
             <button
               onClick={() => setDarkMode((d) => !d)}
               title={darkMode ? 'Helles Design' : 'Dunkles Design'}
@@ -665,6 +650,14 @@ export default function App() {
         </header>
 
         <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-8 py-7">
+          {proxyStatus?.persistenceError && (
+            <div
+              role="alert"
+              className="mb-6 p-4 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-sm text-red-900 dark:text-red-200"
+            >
+              <strong>Speicher-Warnung (/data):</strong> {proxyStatus.persistenceError}
+            </div>
+          )}
           {requires2faSetup && (
             <div
               role="alert"

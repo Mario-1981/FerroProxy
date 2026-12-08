@@ -69,6 +69,7 @@ COPY --from=builder --chown=10001:10001 /build/server.mjs ./server.mjs
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 ENV NODE_ENV=production \
+    NODE_OPTIONS="--max-old-space-size=384" \
     PORT=3000 \
     TZ=Europe/Berlin \
     PUID=10001 \
@@ -82,7 +83,7 @@ EXPOSE 80 443 3000
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD node -e "const p=process.env.PORT||3000;fetch('http://127.0.0.1:'+p+'/api/v1/auth/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD wget -q -T 2 -O /dev/null "http://127.0.0.1:${PORT:-3000}/api/v1/auth/status" || exit 1
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "/app/server.mjs"]

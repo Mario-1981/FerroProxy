@@ -118,12 +118,17 @@ const isProxyEnabled =
   (process.env.NODE_ENV === 'production' && process.env.FERROPROXY_PROXY_ENABLED !== 'false');
 
 function hydrateFromPersistence(): void {
-  const loadedState = persistence.loadState();
-  if (loadedState) {
+  const stateResult = persistence.loadStateSafe();
+  if (stateResult.status === 'ok') {
     state = {
       ...cloneInitialState(),
-      ...loadedState,
+      ...stateResult.data,
     };
+    console.log(
+      `[FerroProxy] Konfiguration geladen (${state.proxyHosts.length} Proxy-Hosts, ${state.certificates.length} Zertifikate, ${state.users.length} Admin-Konten${stateResult.recoveredFromBackup ? ', aus .bak wiederhergestellt' : ''}).`
+    );
+  } else if (stateResult.status === 'corrupt') {
+    persistence.lockWrites(stateResult.error);
   } else {
     const envHttp = Number(process.env.FERROPROXY_HTTP_PORT || '');
     const envHttps = Number(process.env.FERROPROXY_HTTPS_PORT || '');
@@ -135,8 +140,9 @@ function hydrateFromPersistence(): void {
     }
   }
 
-  const loadedAuth = persistence.loadAuth();
-  if (loadedAuth) {
+  const authResult = persistence.loadAuthSafe();
+  if (authResult.status === 'ok') {
+    const loadedAuth = authResult.data;
     adminClaimed = Boolean(loadedAuth.adminClaimed);
     for (const [k, v] of loadedAuth.passwords || []) passwordStore.set(k, v);
     for (const [k, v] of loadedAuth.totp || []) totpStore.set(k, v);
@@ -152,6 +158,12 @@ function hydrateFromPersistence(): void {
     if (typeof loadedAuth.crowdsecApiKey === 'string' && loadedAuth.crowdsecApiKey.trim()) {
       crowdsecStoredApiKey = loadedAuth.crowdsecApiKey.trim();
     }
+  } else if (authResult.status === 'corrupt') {
+    persistence.lockWrites(authResult.error);
+  } else if (stateResult.status === 'ok' && state.users.length > 0 && !hasEnvAdmin()) {
+    persistence.lockWrites(
+      'state.json enthält Admin-Konten, aber auth.json fehlt. Schreibschutz aktiviert, um bestehende Konfiguration nicht zu überschreiben.'
+    );
   }
 }
 
@@ -4138,6 +4150,14 @@ function buildApp(): express.Express {
   });
 
   app.post('/api/v1/reset', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const body = (req.body || {}) as { confirm?: string };
+    if (body.confirm !== 'RESET_PROXY_CONFIG') {
+      res.status(400).json({
+        error: 'Zurücksetzen abgebrochen: Explizite Bestätigung (confirm: "RESET_PROXY_CONFIG") erforderlich.',
+      });
+      return;
+    }
+    persistence.backupBeforeReset();
     const fresh = cloneInitialState();
     certPemStore.clear();
     certSyncTokenStore.clear();
@@ -4389,6 +4409,17 @@ export class ErrorOverlay {}
   process.once('SIGTERM', () => void shutdown());
   process.once('SIGINT', () => void shutdown());
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error(
+    '[FerroProxy] Unbehandelte Promise-Ablehnung (abgefangen):',
+    reason instanceof Error ? reason.stack || reason.message : reason
+  );
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[FerroProxy] Unerwarteter Laufzeitfehler (abgefangen):', err.stack || err.message);
+});
 
 startServer().catch((err) => {
   console.error('Fehler beim Starten des Servers:', err);
