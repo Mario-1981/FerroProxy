@@ -20,6 +20,7 @@ export interface PersistedAuthData {
   certSyncTokens: Array<[string, string]>;
   certDnsTokens?: Array<[string, string]>;
   geoipMaxMind?: { accountId: string; licenseKey: string } | null;
+  crowdsecApiKey?: string | null;
 }
 
 export class PersistenceManager {

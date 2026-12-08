@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Copy, Plus, ShieldAlert, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Check, Copy, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import type {
   CrowdSecCaptchaAction,
   CrowdSecConfig,
@@ -8,9 +8,26 @@ import type {
   CrowdSecMode,
 } from '../types/proxy';
 
+interface CrowdSecRuntimeStatus {
+  enabled: boolean;
+  mode: 'stream' | 'live';
+  lapiUrl: string;
+  apiKeyConfigured: boolean;
+  connected: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  liveDecisionsCount: number;
+  manualDecisionsCount: number;
+  blockedRequestsTotal: number;
+  captchaChallengesTotal: number;
+  appsecEnabled: boolean;
+  appsecBlockedTotal: number;
+}
+
 interface CrowdSecViewProps {
   crowdsec: CrowdSecConfig;
-  onSave: (cfg: CrowdSecConfig) => Promise<string | null>;
+  authToken: string;
+  onSave: (cfg: CrowdSecConfig & { apiKey?: string }) => Promise<string | null>;
 }
 
 const ENV_VAR_RE = /^[A-Z][A-Z0-9_]*$/;
@@ -24,21 +41,45 @@ const isValidHttpUrl = (value: string): boolean => {
   }
 };
 
-export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) => {
+export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, authToken, onSave }) => {
   const [form, setForm] = useState<CrowdSecConfig>({
     ...crowdsec,
     whitelistCidrs: [...crowdsec.whitelistCidrs],
     decisions: crowdsec.decisions.map((d) => ({ ...d })),
   });
+  const [apiKeyInput, setApiKeyInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  // Formular für neue lokale Decision (Simulation / cscli)
+  const [runtimeStatus, setRuntimeStatus] = useState<CrowdSecRuntimeStatus | null>(null);
+  const [liveDecisions, setLiveDecisions] = useState<CrowdSecDecision[]>([]);
+  const [syncingLapi, setSyncingLapi] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
+  // Formular für neue lokale Decision (cscli / manuelle Sperre)
   const [newValue, setNewValue] = useState('');
   const [newType, setNewType] = useState<CrowdSecDecisionType>('ban');
   const [newScenario, setNewScenario] = useState('crowdsecurity/http-probing');
   const [newDuration, setNewDuration] = useState('4h');
+
+  const fetchRuntimeStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/crowdsec/status', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          status: CrowdSecRuntimeStatus;
+          liveDecisions: CrowdSecDecision[];
+        };
+        setRuntimeStatus(data.status);
+        setLiveDecisions(data.liveDecisions || []);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, [authToken]);
 
   useEffect(() => {
     setForm({
@@ -48,6 +89,10 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
     });
   }, [crowdsec]);
 
+  useEffect(() => {
+    void fetchRuntimeStatus();
+  }, [fetchRuntimeStatus, crowdsec]);
+
   const bouncerCliCmd = 'docker exec crowdsec cscli bouncers add ferroproxy-bouncer -o raw';
 
   const handleCopyCli = () => {
@@ -56,7 +101,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
     setTimeout(() => setCopiedCmd(false), 2000);
   };
 
-  const persist = async (nextConfig: CrowdSecConfig) => {
+  const persist = async (nextConfig: CrowdSecConfig, includeApiKey = false) => {
     setError(null);
     if (nextConfig.enabled) {
       if (!isValidHttpUrl(nextConfig.lapiUrl)) {
@@ -65,7 +110,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
       }
       if (!ENV_VAR_RE.test(nextConfig.apiKeyEnv.trim())) {
         setError(
-          'API-Key muss als Name einer Umgebungsvariable angegeben werden (z. B. CROWDSEC_LAPI_KEY), nicht als Klartext-Schlüssel.'
+          'Bitte einen gültigen Namen für die Umgebungsvariable angeben (z. B. CROWDSEC_LAPI_KEY).'
         );
         return;
       }
@@ -81,14 +126,49 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
       lapiUrl: nextConfig.lapiUrl.trim(),
       apiKeyEnv: nextConfig.apiKeyEnv.trim(),
       appsecUrl: nextConfig.appsecUrl.trim(),
+      ...(includeApiKey && apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
     });
     setSaving(false);
-    if (err) setError(err);
+    if (err) {
+      setError(err);
+    } else {
+      if (includeApiKey && apiKeyInput.trim()) setApiKeyInput('');
+      void fetchRuntimeStatus();
+    }
+  };
+
+  const handleSyncNow = async () => {
+    setSyncingLapi(true);
+    setSyncMessage(null);
+    setError(null);
+    try {
+      const res = await fetch('/api/v1/crowdsec/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        status?: CrowdSecRuntimeStatus;
+        liveDecisions?: CrowdSecDecision[];
+      };
+      if (data.status) setRuntimeStatus(data.status);
+      if (data.liveDecisions) setLiveDecisions(data.liveDecisions);
+      if (res.ok && data.ok) {
+        setSyncMessage(data.message || 'CrowdSec LAPI erfolgreich synchronisiert.');
+      } else {
+        setError(data.message || 'LAPI-Synchronisierung fehlgeschlagen.');
+      }
+    } catch {
+      setError('Verbindung zum Server fehlgeschlagen.');
+    } finally {
+      setSyncingLapi(false);
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void persist(form);
+    void persist(form, true);
   };
 
   const handleAddDecision = (e: React.FormEvent) => {
@@ -110,7 +190,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
     };
     setForm(next);
     setNewValue('');
-    void persist(next);
+    void persist(next, false);
   };
 
   const handleRemoveDecision = (id: string) => {
@@ -119,19 +199,87 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
       decisions: form.decisions.filter((d) => d.id !== id),
     };
     setForm(next);
-    void persist(next);
+    void persist(next, false);
   };
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          Nativer <strong>CrowdSec LAPI Bouncer</strong> in Rust: synchronisiert aktive
-          IP/CIDR-Sperren und Community-Blocklisten im Hintergrund (Stream-Modus mit 0-ms-Cache)
-          und nutzt bei <code className="font-mono text-xs">captcha</code>-Entscheidungen direkt
-          den eingebauten <strong>Anubis SHA-256 PoW-Schutz</strong>.
+          Live <strong>CrowdSec LAPI & AppSec Bouncer</strong>: synchronisiert aktive
+          IP/CIDR-Sperren und Community-Blocklisten automatisch mit Ihrer CrowdSec-Instanz und
+          leitet <code className="font-mono text-xs">captcha</code>-Entscheidungen direkt an den
+          eingebauten <strong>SHA-256 Proof-of-Work Bot-Schutz</strong> weiter.
         </p>
+        <button
+          type="button"
+          onClick={() => void handleSyncNow()}
+          disabled={syncingLapi || !form.enabled}
+          className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-orange-500 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${syncingLapi ? 'animate-spin' : ''}`} />
+          {syncingLapi ? 'Synchronisiere…' : 'Jetzt mit LAPI synchronisieren'}
+        </button>
       </div>
+
+      {/* Live LAPI Runtime Status Bar */}
+      {runtimeStatus && (
+        <section className="grid grid-cols-2 sm:grid-cols-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 text-xs">
+          <div className="p-4">
+            <div className="text-slate-500 dark:text-slate-400">LAPI-Verbindung</div>
+            <div
+              className={`mt-1 font-semibold ${
+                runtimeStatus.connected
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : runtimeStatus.apiKeyConfigured
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {runtimeStatus.connected
+                ? 'Verbunden (Live)'
+                : runtimeStatus.apiKeyConfigured
+                  ? 'Nicht erreichbar'
+                  : 'Kein API-Key'}
+            </div>
+            {runtimeStatus.lastSyncAt && (
+              <div className="mt-0.5 text-[11px] font-mono text-slate-400 truncate">
+                Sync: {new Date(runtimeStatus.lastSyncAt).toLocaleTimeString('de-DE')}
+              </div>
+            )}
+          </div>
+          <div className="p-4">
+            <div className="text-slate-500 dark:text-slate-400">Live-LAPI Sperren</div>
+            <div className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {runtimeStatus.liveDecisionsCount}
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="text-slate-500 dark:text-slate-400">Blockierte Anfragen</div>
+            <div className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {runtimeStatus.blockedRequestsTotal}
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="text-slate-500 dark:text-slate-400">PoW-Challenges / AppSec</div>
+            <div className="mt-1 text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {runtimeStatus.captchaChallengesTotal} / {runtimeStatus.appsecBlockedTotal}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {syncMessage && (
+        <div className="p-3 text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 rounded-lg border border-emerald-200 dark:border-emerald-900">
+          {syncMessage}
+        </div>
+      )}
+
+      {runtimeStatus?.lastError && !error && (
+        <div className="p-3 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 rounded-lg border border-amber-200 dark:border-amber-900">
+          LAPI-Hinweis: {runtimeStatus.lastError}
+        </div>
+      )}
 
       {/* Bouncer Configuration */}
       <form
@@ -167,7 +315,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
           <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Bouncer-Key auf deinem CrowdSec-Server erzeugen:
+                Bouncer-Key auf Ihrem CrowdSec-Server erzeugen:
               </div>
               <code className="block font-mono text-xs text-slate-800 dark:text-slate-200 mt-0.5 break-all">
                 {bouncerCliCmd}
@@ -186,7 +334,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
           <div
             className={`space-y-4 ${!form.enabled ? 'opacity-50 pointer-events-none' : ''}`}
           >
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <label className="block">
                 <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   CrowdSec LAPI-URL
@@ -202,13 +350,31 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
 
               <label className="block">
                 <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  LAPI-Key Umgebungsvariable (kein Klartext in TOML!)
+                  LAPI-Key Umgebungsvariable
                 </span>
                 <input
                   type="text"
                   value={form.apiKeyEnv}
                   onChange={(e) => setForm({ ...form, apiKeyEnv: e.target.value })}
                   placeholder="CROWDSEC_LAPI_KEY"
+                  className="w-full px-3 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                />
+              </label>
+
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Optional: LAPI-Key direkt hinterlegen
+                </span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={
+                    runtimeStatus?.apiKeyConfigured
+                      ? '•••••••• (bereits konfiguriert)'
+                      : 'Leer = aus Umgebungsvariable'
+                  }
                   className="w-full px-3 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                 />
               </label>
@@ -224,7 +390,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
                   onChange={(e) => setForm({ ...form, mode: e.target.value as CrowdSecMode })}
                   className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                 >
-                  <option value="stream">Stream (Empfohlen · DashMap-Cache)</option>
+                  <option value="stream">Stream (Empfohlen · lokaler Cache)</option>
                   <option value="live">Live (LAPI pro Anfrage)</option>
                 </select>
               </label>
@@ -272,7 +438,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
                   }
                   className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                 >
-                  <option value="pow_challenge">Anubis SHA-256 PoW (lokal)</option>
+                  <option value="pow_challenge">SHA-256 PoW (lokal)</option>
                   <option value="ban">Wie Ban blockieren</option>
                 </select>
               </label>
@@ -330,7 +496,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
                       CrowdSec AppSec (WAF / Virtual Patching) aktivieren
                     </span>
                     <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                      Prüft Anfragen zusätzlich gegen die CrowdSec AppSec-Engine (Port 7422).
+                      Prüft Anfragen live gegen die CrowdSec AppSec-Engine (Port 7422).
                     </span>
                   </span>
                 </label>
@@ -350,8 +516,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
 
         <div className="px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex items-center justify-between gap-3">
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Synchronisiert automatisch mit <code className="font-mono">ferroproxy.toml</code> und{' '}
-            <code className="font-mono">docker-compose.yml</code> (inkl. CrowdSec-Container).
+            Wird sofort live in der Proxy-Engine übernommen und dauerhaft gespeichert.
           </span>
           <button
             type="submit"
@@ -363,16 +528,71 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
         </div>
       </form>
 
-      {/* Active Decisions Cache & Simulator */}
+      {/* Live LAPI Decisions (read-only snapshot from CrowdSec server) */}
+      {liveDecisions.length > 0 && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Synchronisierte LAPI Decisions ({liveDecisions.length})
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Automatisch von der verbundenen CrowdSec-Instanz bezogene Sperren.
+            </p>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="py-3 px-5">IP / Bereich</th>
+                  <th className="py-3 px-4">Aktion</th>
+                  <th className="py-3 px-4">Quelle</th>
+                  <th className="py-3 px-4">Szenario</th>
+                  <th className="py-3 px-5">Dauer</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+                {liveDecisions.map((dec) => (
+                  <tr key={dec.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                    <td className="py-3 px-5 font-mono font-medium text-slate-900 dark:text-slate-100">
+                      {dec.value}
+                    </td>
+                    <td className="py-3 px-4 font-mono">
+                      <span
+                        className={
+                          dec.type === 'ban'
+                            ? 'font-semibold text-red-700 dark:text-red-400'
+                            : 'font-semibold text-amber-700 dark:text-amber-400'
+                        }
+                      >
+                        {dec.type === 'ban'
+                          ? `ban (${form.banHttpStatus})`
+                          : form.captchaAction === 'pow_challenge'
+                            ? 'captcha → PoW'
+                            : `captcha → ban (${form.banHttpStatus})`}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">{dec.origin}</td>
+                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">{dec.scenario}</td>
+                    <td className="py-3 px-5 font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                      {dec.duration}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Local / Manual Decisions */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Aktive CrowdSec Decisions ({form.decisions.length})
+              Lokale Sperrliste ({form.decisions.length})
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Entscheidungen aus der LAPI / Community-Blocklist (CAPI) — direkt im Routing-Tester
-              überprüfbar.
+              Zusätzliche lokale IP/CIDR-Sperren, die unmittelbar live im Proxy greifen.
             </p>
           </div>
         </div>
@@ -421,7 +641,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
 
         {form.decisions.length === 0 ? (
           <div className="py-10 px-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            Aktuell keine aktiven Decisions im lokalen Bouncer-Cache.
+            Aktuell keine lokalen Decisions hinterlegt.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -456,7 +676,7 @@ export const CrowdSecView: React.FC<CrowdSecViewProps> = ({ crowdsec, onSave }) 
                         {dec.type === 'ban'
                           ? `ban (${form.banHttpStatus})`
                           : form.captchaAction === 'pow_challenge'
-                            ? 'captcha → Anubis PoW'
+                            ? 'captcha → PoW'
                             : `captcha → ban (${form.banHttpStatus})`}
                       </span>
                     </td>

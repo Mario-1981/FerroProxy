@@ -34,7 +34,12 @@ interface UsersAccessControlViewProps {
   onDeleteUser: (id: string) => Promise<string | null>;
   onResetUser2fa: (id: string) => Promise<string | null>;
   onSaveAdminSecurity: (sec: AdminSecurityConfig) => Promise<string | null>;
-  onSyncAuthState: (nextState: ProxyState, nextUser?: AdminUser, message?: string) => void;
+  onSyncAuthState: (
+    nextState: ProxyState,
+    nextUser?: AdminUser,
+    message?: string,
+    upgradedToken?: string
+  ) => void;
 }
 
 const emptyAdmin = (): AdminUser & { password: string } => ({
@@ -210,6 +215,7 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
       });
       const data = (await res.json()) as {
         backupCodes?: string[];
+        token?: string;
         user?: AdminUser;
         state?: ProxyState;
         error?: string;
@@ -221,7 +227,12 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
       setTotpSetup(null);
       setTotpConfirmCode('');
       setFreshBackupCodes(data.backupCodes || null);
-      onSyncAuthState(data.state, data.user, 'Authenticator-App (TOTP) erfolgreich aktiviert');
+      onSyncAuthState(
+        data.state,
+        data.user,
+        'Authenticator-App (TOTP) erfolgreich aktiviert',
+        data.token
+      );
     } catch {
       setTotpError('Verbindung zum Server fehlgeschlagen.');
     } finally {
@@ -303,6 +314,7 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
         }),
       });
       const verData = (await verRes.json()) as {
+        token?: string;
         user?: AdminUser;
         state?: ProxyState;
         error?: string;
@@ -313,7 +325,12 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
       }
 
       setKeyName('');
-      onSyncAuthState(verData.state, verData.user, 'USB-Sicherheitsschlüssel registriert');
+      onSyncAuthState(
+        verData.state,
+        verData.user,
+        'USB-Sicherheitsschlüssel registriert',
+        verData.token
+      );
     } catch (err) {
       setKeyError(mapWebAuthnError(err));
     } finally {

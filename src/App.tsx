@@ -96,6 +96,7 @@ export default function App() {
   const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(true);
   const [enforceIpAllowlist, setEnforceIpAllowlist] = useState<boolean>(false);
   const [twoFaEmergencyDisabled, setTwoFaEmergencyDisabled] = useState<boolean>(false);
+  const [requires2faSetup, setRequires2faSetup] = useState<boolean>(false);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
 
   const [state, setState] = useState<ProxyState | null>(null);
@@ -214,20 +215,26 @@ export default function App() {
     user: AdminUser;
     clientIp: string;
     twoFaEmergencyDisabled?: boolean;
+    requires2faSetup?: boolean;
     state: ProxyState;
   }) => {
     setAuthToken(payload.token);
     setCurrentUser(payload.user);
     setClientIp(payload.clientIp);
     setTwoFaEmergencyDisabled(Boolean(payload.twoFaEmergencyDisabled));
+    setRequires2faSetup(Boolean(payload.requires2faSetup));
     setState(payload.state);
     setNeedsBootstrap(false);
-    setActiveSection(payload.twoFaEmergencyDisabled ? 'users' : 'overview');
-    void fetchProxyStatus(payload.token);
+    setActiveSection(payload.twoFaEmergencyDisabled || payload.requires2faSetup ? 'users' : 'overview');
+    if (!payload.requires2faSetup) {
+      void fetchProxyStatus(payload.token);
+    }
     showToast(
-      payload.twoFaEmergencyDisabled
-        ? 'Angemeldet im 2FA-Notfallmodus (FERROPROXY_DISABLE_2FA aktiv)'
-        : `Willkommen, ${payload.user.name}`
+      payload.requires2faSetup
+        ? '2FA-Pflicht aktiv: Bitte richten Sie zuerst 2FA ein'
+        : payload.twoFaEmergencyDisabled
+          ? 'Angemeldet im 2FA-Notfallmodus (FERROPROXY_DISABLE_2FA aktiv)'
+          : `Willkommen, ${payload.user.name}`
     );
   };
 
@@ -241,6 +248,7 @@ export default function App() {
     setAuthToken(null);
     setCurrentUser(null);
     setTwoFaEmergencyDisabled(false);
+    setRequires2faSetup(false);
     setState(null);
     setProxyStatus(null);
     void fetchAuthStatus();
@@ -508,9 +516,15 @@ export default function App() {
   const handleSyncAuthState = (
     nextState: ProxyState,
     nextUser?: AdminUser,
-    message?: string
+    message?: string,
+    upgradedToken?: string
   ) => {
     setState(nextState);
+    if (upgradedToken) {
+      setAuthToken(upgradedToken);
+      setRequires2faSetup(false);
+      void fetchProxyStatus(upgradedToken);
+    }
     if (nextUser) {
       setCurrentUser(nextUser);
     } else if (currentUser) {
@@ -530,7 +544,9 @@ export default function App() {
     return res.error || 'Fehler beim Speichern.';
   };
 
-  const handleSaveCrowdSec = async (cfg: CrowdSecConfig): Promise<string | null> => {
+  const handleSaveCrowdSec = async (
+    cfg: CrowdSecConfig & { apiKey?: string }
+  ): Promise<string | null> => {
     const res = await apiRequest('/api/v1/crowdsec', 'PUT', cfg);
     if (res.ok) {
       showToast(cfg.enabled ? 'CrowdSec Bouncer gespeichert' : 'CrowdSec Bouncer deaktiviert');
@@ -582,8 +598,15 @@ export default function App() {
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <Sidebar
-        activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        activeSection={requires2faSetup ? 'users' : activeSection}
+        onSelectSection={(sec) => {
+          if (requires2faSetup && sec !== 'users') {
+            showToast('2FA-Pflicht aktiv: Bitte zuerst Authenticator-App oder Sicherheitsschlüssel einrichten.');
+            setActiveSection('users');
+            return;
+          }
+          setActiveSection(sec);
+        }}
         state={state}
         currentUser={currentUser}
         clientIp={clientIp}
@@ -613,21 +636,23 @@ export default function App() {
                 /
               </span>
               <span className="font-display font-semibold text-slate-900 dark:text-slate-100 truncate">
-                {SECTION_LABELS[activeSection]}
+                {SECTION_LABELS[requires2faSetup ? 'users' : activeSection]}
               </span>
             </nav>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
-            <button
-              onClick={() => void handleResetDefaults()}
-              title="Beispielrouten wiederherstellen"
-              aria-label="Beispielrouten wiederherstellen"
-              className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
+            {!requires2faSetup && (
+              <button
+                onClick={() => void handleResetDefaults()}
+                title="Beispielrouten wiederherstellen"
+                aria-label="Beispielrouten wiederherstellen"
+                className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+            )}
             <button
               onClick={() => setDarkMode((d) => !d)}
               title={darkMode ? 'Helles Design' : 'Dunkles Design'}
@@ -640,6 +665,16 @@ export default function App() {
         </header>
 
         <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-8 py-7">
+          {requires2faSetup && (
+            <div
+              role="alert"
+              className="mb-6 p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-sm text-amber-900 dark:text-amber-200"
+            >
+              <strong>2FA-Pflicht aktiv:</strong> Für Admin-Konten ist eine Zwei-Faktor-Authentifizierung
+              vorgeschrieben. Bitte richten Sie unten eine <strong>Authenticator-App (TOTP)</strong> oder
+              einen <strong>Passkey / Sicherheitsschlüssel</strong> ein, um alle weiteren Bereiche freizuschalten.
+            </div>
+          )}
           <Suspense
             fallback={
               <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
@@ -647,7 +682,7 @@ export default function App() {
               </div>
             }
           >
-            {activeSection === 'overview' && (
+            {!requires2faSetup && activeSection === 'overview' && (
               <OverviewView
                 state={state}
                 proxyStatus={proxyStatus}
@@ -656,7 +691,7 @@ export default function App() {
                 onReloadProxy={handleReloadProxy}
               />
             )}
-            {activeSection === 'hosts' && (
+            {!requires2faSetup && activeSection === 'hosts' && (
               <ProxyHostsView
                 hosts={state.proxyHosts}
                 certificates={state.certificates}
@@ -666,7 +701,7 @@ export default function App() {
                 onToggleHost={(id) => void handleToggleHost(id)}
               />
             )}
-            {activeSection === 'redirections' && (
+            {!requires2faSetup && activeSection === 'redirections' && (
               <RedirectionsView
                 redirections={state.redirectionHosts}
                 certificates={state.certificates}
@@ -675,7 +710,7 @@ export default function App() {
                 onToggle={(id) => void handleToggleRedirection(id)}
               />
             )}
-            {activeSection === 'streams' && (
+            {!requires2faSetup && activeSection === 'streams' && (
               <StreamsView
                 streams={state.streams}
                 onSave={(s) => void handleSaveStream(s)}
@@ -683,7 +718,7 @@ export default function App() {
                 onToggle={(id) => void handleToggleStream(id)}
               />
             )}
-            {activeSection === 'well-known' && (
+            {!requires2faSetup && activeSection === 'well-known' && (
               <WellKnownView
                 entries={state.wellKnownEntries || []}
                 proxyHosts={state.proxyHosts}
@@ -693,7 +728,7 @@ export default function App() {
                 onToggle={(id) => void handleToggleWellKnown(id)}
               />
             )}
-            {activeSection === 'default-page' && (
+            {!requires2faSetup && activeSection === 'default-page' && (
               <DefaultPageView
                 defaultPage={
                   state.defaultPage || {
@@ -712,7 +747,7 @@ export default function App() {
                 onSave={handleSaveDefaultPage}
               />
             )}
-            {activeSection === 'certificates' && (
+            {!requires2faSetup && activeSection === 'certificates' && (
               <CertificatesView
                 certificates={state.certificates}
                 certApi={
@@ -739,7 +774,7 @@ export default function App() {
                 onRunCertSyncSource={handleRunCertSyncSource}
               />
             )}
-            {activeSection === 'access' && (
+            {!requires2faSetup && activeSection === 'access' && (
               <AccessListsView
                 accessLists={state.accessLists}
                 hosts={state.proxyHosts}
@@ -747,17 +782,21 @@ export default function App() {
                 onDelete={(id) => void handleDeleteAccessList(id)}
               />
             )}
-            {activeSection === 'crowdsec' && (
-              <CrowdSecView crowdsec={state.crowdsec} onSave={handleSaveCrowdSec} />
+            {!requires2faSetup && activeSection === 'crowdsec' && (
+              <CrowdSecView
+                crowdsec={state.crowdsec}
+                authToken={authToken}
+                onSave={handleSaveCrowdSec}
+              />
             )}
-            {activeSection === 'geoip' && (
+            {!requires2faSetup && activeSection === 'geoip' && (
               <GeoIpView
                 geoIp={state.geoIp}
                 authToken={authToken}
                 onSave={handleSaveGeoIp}
               />
             )}
-            {activeSection === 'users' && (
+            {(requires2faSetup || activeSection === 'users') && (
               <UsersAccessControlView
                 users={state.users}
                 currentUser={currentUser}
@@ -772,7 +811,7 @@ export default function App() {
                 onSyncAuthState={handleSyncAuthState}
               />
             )}
-            {activeSection === 'tester' && <RoutingTesterView state={state} />}
+            {!requires2faSetup && activeSection === 'tester' && <RoutingTesterView state={state} />}
           </Suspense>
         </main>
       </div>

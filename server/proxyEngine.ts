@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
@@ -19,7 +20,10 @@ import type {
   StreamRule,
   WellKnownEntry,
 } from '../src/types/proxy.ts';
+import type { BotProtectionService } from './botProtectionService.ts';
+import type { CrowdSecService } from './crowdsecService.ts';
 import type { GeoIpService } from './geoipService.ts';
+import type { SsoService } from './ssoService.ts';
 
 export interface CertPemRecord {
   fullchainPem: string;
@@ -32,11 +36,28 @@ const HOP_BY_HOP_HEADERS = new Set([
   'keep-alive',
   'proxy-authenticate',
   'proxy-authorization',
+  'proxy-connection',
   'te',
   'trailers',
   'transfer-encoding',
   'upgrade',
 ]);
+
+const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|map|json)$/i;
+const MAX_CACHE_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MB
+const MAX_CACHE_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_CACHE_ENTRIES = 500;
+
+interface CachedAssetEntry {
+  statusCode: number;
+  headers: Record<string, string | string[]>;
+  body: Buffer;
+  expiresAt: number;
+  sizeBytes: number;
+}
+
+type ProxyRequest = http.IncomingMessage | http2.Http2ServerRequest;
+type ProxyResponse = http.ServerResponse | http2.Http2ServerResponse;
 
 const EXPLOIT_PATTERNS = [
   /\.\.[/\\]/,
@@ -183,8 +204,15 @@ function sanitizePreservePath(rawUrl: string): string {
   return stripped ? `/${stripped}` : '';
 }
 
-function extractHostHeader(req: http.IncomingMessage): string {
-  const raw = (req.headers.host || '').trim().toLowerCase();
+function extractRawHostHeader(req: ProxyRequest): string {
+  const auth = req.headers[':authority'];
+  const host = req.headers.host;
+  const val = Array.isArray(auth) ? auth[0] : auth || (Array.isArray(host) ? host[0] : host) || '';
+  return String(val).trim();
+}
+
+function extractHostHeader(req: ProxyRequest): string {
+  const raw = extractRawHostHeader(req).toLowerCase();
   if (!raw) return '';
   if (raw.startsWith('[')) {
     const end = raw.indexOf(']');
@@ -200,32 +228,29 @@ function timingSafeTextEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function evaluateAccessListIp(acl: AccessList, clientIp: string): boolean {
+  if (acl.clients.length === 0) return true;
+  let matched: 'allow' | 'deny' | null = null;
+  for (const rule of acl.clients) {
+    if (ipMatchesCidr(clientIp, rule.address)) {
+      matched = rule.directive;
+      if (matched === 'deny') break;
+    }
+  }
+  const hasAllowRules = acl.clients.some((r) => r.directive === 'allow');
+  if (matched === 'deny') return false;
+  if (matched === 'allow') return true;
+  return !hasAllowRules;
+}
+
 function checkAccessList(
   acl: AccessList,
   clientIp: string,
   authHeader: string | undefined
 ): { allowed: boolean; requireBasicAuth: boolean } {
-  // 1. Evaluate IP rules (acl.clients)
-  let ipAllowed = true;
-  if (acl.clients.length > 0) {
-    let matched: 'allow' | 'deny' | null = null;
-    for (const rule of acl.clients) {
-      if (ipMatchesCidr(clientIp, rule.address)) {
-        matched = rule.directive;
-        if (matched === 'deny') break;
-      }
-    }
-    const hasAllowRules = acl.clients.some((r) => r.directive === 'allow');
-    if (matched === 'deny') {
-      ipAllowed = false;
-    } else if (matched === 'allow') {
-      ipAllowed = true;
-    } else {
-      ipAllowed = !hasAllowRules;
-    }
-  }
+  const ipAllowed = evaluateAccessListIp(acl, clientIp);
 
-  // 2. Evaluate Basic Auth credentials (acl.authUsers)
+  // Evaluate Basic Auth credentials (acl.authUsers)
   const enabledAuthUsers = acl.authMode === 'basic' ? acl.authUsers.filter((u) => u.enabled) : [];
   const hasBasicUsers = enabledAuthUsers.length > 0;
   let basicValid = !hasBasicUsers;
@@ -349,11 +374,14 @@ export class LiveProxyEngine {
   private readonly enabled: boolean;
   private readonly dataDir: string | null;
   private readonly geoIpService: GeoIpService | null;
+  private readonly crowdSecService: CrowdSecService | null;
+  private readonly botProtectionService: BotProtectionService | null;
+  private readonly ssoService: SsoService | null;
   private state: ProxyState;
   private certPems: Map<string, CertPemRecord>;
 
   private httpServer: http.Server | null = null;
-  private httpsServer: https.Server | null = null;
+  private httpsServer: http2.Http2SecureServer | https.Server | null = null;
   private httpStatus: ProxyListenerStatus = { port: 80, listening: false, error: null };
   private httpsStatus: ProxyListenerStatus = { port: 443, listening: false, error: null };
   private activeHttpPort: number | null = null;
@@ -365,6 +393,8 @@ export class LiveProxyEngine {
 
   private managedStreams = new Map<string, ManagedStream>();
   private acmeChallenges = new Map<string, string>();
+  private assetCache = new Map<string, CachedAssetEntry>();
+  private assetCacheBytes = 0;
   private totalProxiedRequests = 0;
   private syncQueue: Promise<void> = Promise.resolve();
 
@@ -380,16 +410,31 @@ export class LiveProxyEngine {
     this.acmeChallenges.delete(token.trim());
   }
 
+  public purgeAssetCache(): void {
+    this.assetCache.clear();
+    this.assetCacheBytes = 0;
+  }
+
   constructor(
     initialState: ProxyState,
     certPems: Map<string, CertPemRecord>,
-    options: { enabled: boolean; dataDir: string | null; geoIpService?: GeoIpService | null }
+    options: {
+      enabled: boolean;
+      dataDir: string | null;
+      geoIpService?: GeoIpService | null;
+      crowdSecService?: CrowdSecService | null;
+      botProtectionService?: BotProtectionService | null;
+      ssoService?: SsoService | null;
+    }
   ) {
     this.state = initialState;
     this.certPems = certPems;
     this.enabled = options.enabled;
     this.dataDir = options.dataDir;
     this.geoIpService = options.geoIpService ?? null;
+    this.crowdSecService = options.crowdSecService ?? null;
+    this.botProtectionService = options.botProtectionService ?? null;
+    this.ssoService = options.ssoService ?? null;
     this.httpStatus.port = initialState.httpPort;
     this.httpsStatus.port = initialState.httpsPort;
   }
@@ -516,12 +561,15 @@ export class LiveProxyEngine {
       return;
     }
 
+    this.purgeAssetCache();
     await this.reconcileHttpListener(this.state.httpPort);
     await this.reconcileHttpsListener(this.state.httpsPort);
     await this.reconcileStreams(this.state.streams);
   }
 
-  private async closeHttpServer(srv: http.Server | https.Server | null): Promise<void> {
+  private async closeHttpServer(
+    srv: http.Server | https.Server | http2.Http2SecureServer | null
+  ): Promise<void> {
     if (!srv) return;
     await new Promise<void>((resolve) => {
       try {
@@ -544,10 +592,16 @@ export class LiveProxyEngine {
     this.activeHttpPort = null;
 
     const srv = http.createServer((req, res) => {
-      this.handleHttpRequest(req, res, false);
+      void this.handleHttpRequest(req, res, false).catch((err: unknown) => {
+        console.error('[FerroProxy] HTTP-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.end('500 Internal Proxy Error');
+        }
+      });
     });
     srv.on('upgrade', (req, socket, head) => {
-      this.handleUpgrade(req, socket as net.Socket, head, false);
+      void this.handleUpgrade(req, socket as net.Socket, head, false);
     });
 
     await new Promise<void>((resolve) => {
@@ -591,11 +645,13 @@ export class LiveProxyEngine {
       return;
     }
 
-    const srv = https.createServer(
+    // Native HTTP/2 (ALPN h2) + HTTP/1.1 fallback + WebSocket upgrade support on the same TLS port
+    const srv = http2.createSecureServer(
       {
         cert: fallback.cert,
         key: fallback.key,
         minVersion: 'TLSv1.2',
+        allowHTTP1: true,
         SNICallback: (servername, cb) => {
           const ctx = this.resolveSniContext(servername);
           if (ctx) cb(null, ctx);
@@ -603,11 +659,17 @@ export class LiveProxyEngine {
         },
       },
       (req, res) => {
-        this.handleHttpRequest(req, res, true);
+        void this.handleHttpRequest(req, res, true).catch((err: unknown) => {
+          console.error('[FerroProxy] HTTPS-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
+          if (!res.headersSent) {
+            res.statusCode = 500;
+            res.end('500 Internal Proxy Error');
+          }
+        });
       }
     );
     srv.on('upgrade', (req, socket, head) => {
-      this.handleUpgrade(req, socket as net.Socket, head, true);
+      void this.handleUpgrade(req as http.IncomingMessage, socket as net.Socket, head, true);
     });
 
     await new Promise<void>((resolve) => {
@@ -628,7 +690,7 @@ export class LiveProxyEngine {
         this.activeHttpsPort = port;
         this.httpsStatus = { port, listening: true, error: null };
         console.log(
-          `[FerroProxy] Live HTTPS-Proxy (TLS/SNI) aktiv auf Port :${port} (${this.sniContexts.size} SNI-Domains)`
+          `[FerroProxy] Live HTTPS-Proxy (TLS/SNI + HTTP/2) aktiv auf Port :${port} (${this.sniContexts.size} SNI-Domains)`
         );
         resolve();
       });
@@ -842,16 +904,61 @@ export class LiveProxyEngine {
     });
   }
 
-  private isBlockedByCrowdSec(clientIp: string): boolean {
-    if (!this.state.crowdsec.enabled) return false;
-    return this.state.crowdsec.decisions.some(
-      (d) =>
-        (d.type === 'ban' || d.type === 'captcha') &&
-        ipMatchesCidr(clientIp, d.value)
-    );
+  private getCachedAsset(key: string): CachedAssetEntry | null {
+    const entry = this.assetCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this.assetCache.delete(key);
+      this.assetCacheBytes = Math.max(0, this.assetCacheBytes - entry.sizeBytes);
+      return null;
+    }
+    // LRU touch
+    this.assetCache.delete(key);
+    this.assetCache.set(key, entry);
+    return entry;
   }
 
-  private sendWellKnown(res: http.ServerResponse, entry: WellKnownEntry): void {
+  private setCachedAsset(key: string, entry: CachedAssetEntry): void {
+    if (entry.sizeBytes > MAX_CACHE_ENTRY_BYTES) return;
+    const existing = this.assetCache.get(key);
+    if (existing) {
+      this.assetCache.delete(key);
+      this.assetCacheBytes = Math.max(0, this.assetCacheBytes - existing.sizeBytes);
+    }
+    while (
+      this.assetCache.size >= MAX_CACHE_ENTRIES ||
+      this.assetCacheBytes + entry.sizeBytes > MAX_CACHE_TOTAL_BYTES
+    ) {
+      const oldestKey = this.assetCache.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.assetCache.get(oldestKey);
+      this.assetCache.delete(oldestKey);
+      if (oldest) {
+        this.assetCacheBytes = Math.max(0, this.assetCacheBytes - oldest.sizeBytes);
+      }
+    }
+    this.assetCache.set(key, entry);
+    this.assetCacheBytes += entry.sizeBytes;
+  }
+
+  private parseCacheTtlMs(cacheControl: string | undefined, pathname: string): number {
+    const cc = (cacheControl || '').toLowerCase();
+    if (cc.includes('no-store') || cc.includes('no-cache') || cc.includes('private')) {
+      return 0;
+    }
+    const maxAgeMatch = cc.match(/max-age=(\d+)/);
+    if (maxAgeMatch) {
+      const secs = Number(maxAgeMatch[1]);
+      if (secs <= 0) return 0;
+      return Math.min(3600, Math.max(30, secs)) * 1000;
+    }
+    if (STATIC_ASSET_EXT_RE.test(pathname)) {
+      return 300_000; // Default 5 min for static assets when cacheAssets is enabled
+    }
+    return 0;
+  }
+
+  private sendWellKnown(res: ProxyResponse, entry: WellKnownEntry): void {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (entry.corsEnabled) {
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -889,7 +996,7 @@ export class LiveProxyEngine {
   }
 
   private sendDefaultPage(
-    res: http.ServerResponse,
+    res: ProxyResponse,
     host: string,
     rawUrl: string,
     pathname: string
@@ -952,15 +1059,22 @@ export class LiveProxyEngine {
     res.end(html);
   }
 
-  private handleHttpRequest(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
+  private async handleHttpRequest(
+    req: ProxyRequest,
+    res: ProxyResponse,
     isTls: boolean
-  ): void {
+  ): Promise<void> {
     this.totalProxiedRequests += 1;
-    const clientIp = normalizeIp(req.socket.remoteAddress);
+    const clientIp = normalizeIp(req.socket?.remoteAddress);
+    const rawHostHeader = extractRawHostHeader(req);
     const host = extractHostHeader(req);
     const rawUrl = req.url || '/';
+    const method = (req.method || 'GET').toUpperCase();
+    const userAgent = String(req.headers['user-agent'] || '');
+    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined;
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const acceptHeader = typeof req.headers.accept === 'string' ? req.headers.accept : undefined;
+
     let pathname = '/';
     try {
       pathname = new URL(rawUrl, 'http://ferroproxy.local').pathname;
@@ -1034,12 +1148,26 @@ export class LiveProxyEngine {
       return;
     }
 
-    // 7. CrowdSec IP check
-    if (this.isBlockedByCrowdSec(clientIp)) {
-      res.statusCode = 403;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end('403 Forbidden — Blocked by CrowdSec');
-      return;
+    // 7. Live CrowdSec LAPI / AppSec Bouncer (per-host toggle supported)
+    let forcePowFromCrowdSec = false;
+    if (this.crowdSecService && this.state.crowdsec.enabled && proxyHost.crowdsecEnabled !== false) {
+      const csDecision = await this.crowdSecService.evaluateRequest({
+        clientIp,
+        host,
+        method,
+        uri: rawUrl,
+        userAgent,
+      });
+      if (csDecision.action === 'ban') {
+        res.statusCode = csDecision.statusCode;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(`${csDecision.statusCode} ${csDecision.reason || 'Blocked by CrowdSec'}`);
+        return;
+      }
+      if (csDecision.action === 'captcha') {
+        forcePowFromCrowdSec = true;
+      }
     }
 
     // 7b. Live GeoIP Country / ASN Blocker (runs after ACME HTTP-01 so Let's Encrypt is never blocked)
@@ -1060,23 +1188,132 @@ export class LiveProxyEngine {
       }
     }
 
-    // 8. Access List (IP CIDR + Basic Auth)
+    // 7c. Live Proof-of-Work Bot Protection (Anubis-style SHA-256 PoW + CrowdSec captchaAction)
+    if (this.botProtectionService && (proxyHost.botProtection?.enabled || forcePowFromCrowdSec)) {
+      const botOutcome = this.botProtectionService.evaluateRequest({
+        config: proxyHost.botProtection,
+        forceChallengeFromCrowdSec: forcePowFromCrowdSec,
+        host,
+        clientIp,
+        pathname,
+        rawUrl,
+        userAgent,
+        cookieHeader,
+        isTls,
+      });
+      if (botOutcome.action === 'block') {
+        res.statusCode = botOutcome.statusCode;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(botOutcome.body);
+        return;
+      }
+      if (botOutcome.action === 'redirect') {
+        res.statusCode = 302;
+        res.setHeader('Set-Cookie', botOutcome.setCookie);
+        res.setHeader('Location', botOutcome.location);
+        res.setHeader('Cache-Control', 'no-store');
+        res.end();
+        return;
+      }
+      if (botOutcome.action === 'challenge') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, max-age=0');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.end(botOutcome.html);
+        return;
+      }
+    }
+
+    // 8. Access List (IP CIDR + Basic Auth + Live Forward-Auth + Live OIDC/SSO)
+    let ssoInjectHeaders: Record<string, string> = {};
+    const ssoStripHeaders = new Set<string>();
+    let stripBasicAuthHeader = false;
+
     if (proxyHost.accessListId) {
       const acl = this.state.accessLists.find((a) => a.id === proxyHost.accessListId);
       if (acl) {
-        const decision = checkAccessList(acl, clientIp, req.headers.authorization);
-        if (!decision.allowed) {
-          if (decision.requireBasicAuth) {
-            res.statusCode = 401;
-            res.setHeader('WWW-Authenticate', 'Basic realm="FerroProxy"');
-            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-            res.end('401 Unauthorized');
-          } else {
+        if (acl.authMode === 'forward_auth' || acl.authMode === 'oidc') {
+          const ipAllowed = evaluateAccessListIp(acl, clientIp);
+          const hasIpRules = acl.clients.length > 0;
+          const bypassedBySatisfyAny = acl.satisfyAny && hasIpRules && ipAllowed;
+
+          if (!acl.satisfyAny && !ipAllowed) {
             res.statusCode = 403;
             res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-            res.end('403 Forbidden — Access List');
+            res.end('403 Forbidden — Access List (IP)');
+            return;
           }
-          return;
+
+          if (!bypassedBySatisfyAny && this.ssoService) {
+            const ssoOutcome =
+              acl.authMode === 'forward_auth'
+                ? await this.ssoService.evaluateForwardAuth({
+                    acl,
+                    clientIp,
+                    host,
+                    hostHeader: rawHostHeader || host,
+                    method,
+                    rawUrl,
+                    isTls,
+                    cookieHeader,
+                    authorizationHeader: authHeader,
+                    acceptHeader,
+                  })
+                : await this.ssoService.evaluateOidc({
+                    acl,
+                    host,
+                    hostHeader: rawHostHeader || host,
+                    pathname,
+                    rawUrl,
+                    isTls,
+                    cookieHeader,
+                    acceptHeader,
+                  });
+
+            if (ssoOutcome.action === 'redirect') {
+              res.statusCode = 302;
+              if (ssoOutcome.setCookie) {
+                res.setHeader('Set-Cookie', ssoOutcome.setCookie);
+              }
+              res.setHeader('Location', ssoOutcome.location);
+              res.setHeader('Cache-Control', 'no-store');
+              res.end();
+              return;
+            }
+            if (ssoOutcome.action === 'deny') {
+              res.statusCode = ssoOutcome.statusCode;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(ssoOutcome.body);
+              return;
+            }
+            ssoInjectHeaders = ssoOutcome.injectHeaders;
+            for (const h of ssoOutcome.stripHeaders) ssoStripHeaders.add(h);
+          } else if (acl.sso?.stripIncomingHeaders) {
+            for (const h of acl.sso.copyHeaders || []) {
+              ssoStripHeaders.add(h.toLowerCase());
+            }
+          }
+        } else {
+          const decision = checkAccessList(acl, clientIp, authHeader);
+          if (!decision.allowed) {
+            if (decision.requireBasicAuth) {
+              res.statusCode = 401;
+              res.setHeader('WWW-Authenticate', 'Basic realm="FerroProxy"');
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end('401 Unauthorized');
+            } else {
+              res.statusCode = 403;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end('403 Forbidden — Access List');
+            }
+            return;
+          }
+          if (acl.authMode === 'basic' && !acl.passAuth) {
+            stripBasicAuthHeader = true;
+          }
         }
       }
     }
@@ -1119,6 +1356,40 @@ export class LiveProxyEngine {
       }
     }
 
+    const mergedCustomHeaders = {
+      ...(proxyHost.customHeaders || {}),
+      ...locationCustomHeaders,
+    };
+
+    // 10b. Live Asset Cache Lookup (GET / HEAD only when cacheAssets enabled & unauthenticated)
+    const canCacheReq =
+      proxyHost.cacheAssets &&
+      (method === 'GET' || method === 'HEAD') &&
+      !authHeader &&
+      !proxyHost.accessListId;
+    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const encBucket = acceptEnc.includes('br') ? 'br' : acceptEnc.includes('gzip') ? 'gzip' : 'id';
+    const cacheKey = canCacheReq ? `${host}|${upstreamPath}|${encBucket}` : '';
+
+    if (canCacheReq && cacheKey) {
+      const cached = this.getCachedAsset(cacheKey);
+      if (cached) {
+        const hitHeaders: http.OutgoingHttpHeaders = { ...cached.headers, 'x-ferroproxy-cache': 'HIT' };
+        if (isTls && proxyHost.hstsEnabled) {
+          hitHeaders['strict-transport-security'] = proxyHost.hstsSubdomains
+            ? 'max-age=31536000; includeSubDomains'
+            : 'max-age=31536000';
+        }
+        (res as http.ServerResponse).writeHead(cached.statusCode, hitHeaders);
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          (res as http.ServerResponse).end(cached.body);
+        }
+        return;
+      }
+    }
+
     // 11. Forward HTTP/HTTPS request to upstream
     const geoHeaderName =
       this.state.geoIp?.injectCountryHeader &&
@@ -1129,15 +1400,27 @@ export class LiveProxyEngine {
 
     const outgoingHeaders: http.OutgoingHttpHeaders = {};
     for (const [k, v] of Object.entries(req.headers)) {
+      if (k.startsWith(':')) continue; // Strip HTTP/2 pseudo-headers when forwarding over HTTP/1.1
       const lower = k.toLowerCase();
       if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-      // Anti-Spoofing: strip client-supplied GeoIP country header before setting verified value
       if (geoHeaderLower && lower === geoHeaderLower) continue;
+      if (ssoStripHeaders.has(lower)) continue;
+      if (stripBasicAuthHeader && lower === 'authorization') continue;
       if (v !== undefined) outgoingHeaders[k] = v;
+    }
+
+    if (!outgoingHeaders.host && (rawHostHeader || host)) {
+      outgoingHeaders.host = rawHostHeader || host;
     }
 
     if (geoHeaderName && resolvedGeoCountry) {
       outgoingHeaders[geoHeaderName] = resolvedGeoCountry;
+    }
+
+    for (const [name, value] of Object.entries(ssoInjectHeaders)) {
+      if (isValidHeaderName(name) && isValidHeaderValue(value)) {
+        outgoingHeaders[name] = value;
+      }
     }
 
     const existingXff = req.headers['x-forwarded-for'];
@@ -1146,12 +1429,8 @@ export class LiveProxyEngine {
       : clientIp;
     outgoingHeaders['x-real-ip'] = clientIp;
     outgoingHeaders['x-forwarded-proto'] = isTls ? 'https' : 'http';
-    outgoingHeaders['x-forwarded-host'] = req.headers.host || host;
+    outgoingHeaders['x-forwarded-host'] = rawHostHeader || host;
 
-    const mergedCustomHeaders = {
-      ...(proxyHost.customHeaders || {}),
-      ...locationCustomHeaders,
-    };
     for (const [name, value] of Object.entries(mergedCustomHeaders)) {
       if (isValidHeaderName(name) && isValidHeaderValue(value)) {
         outgoingHeaders[name] = value;
@@ -1162,7 +1441,7 @@ export class LiveProxyEngine {
       hostname: targetHost,
       port: targetPort,
       path: upstreamPath,
-      method: req.method,
+      method,
       headers: outgoingHeaders,
       timeout: 60_000,
       ...(targetScheme === 'https' ? { rejectUnauthorized: false } : {}),
@@ -1170,11 +1449,19 @@ export class LiveProxyEngine {
 
     const transport = targetScheme === 'https' ? https : http;
     const upstreamReq = transport.request(requestOptions, (upstreamRes) => {
+      const statusCode = upstreamRes.statusCode || 502;
       const responseHeaders: http.OutgoingHttpHeaders = {};
+      const cacheableHeaders: Record<string, string | string[]> = {};
+
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         const lower = k.toLowerCase();
         if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-        if (v !== undefined) responseHeaders[k] = v;
+        if (v !== undefined) {
+          responseHeaders[k] = v;
+          if (typeof v === 'string' || Array.isArray(v)) {
+            cacheableHeaders[lower] = v;
+          }
+        }
       }
       if (isTls && proxyHost.hstsEnabled) {
         responseHeaders['strict-transport-security'] = proxyHost.hstsSubdomains
@@ -1184,11 +1471,59 @@ export class LiveProxyEngine {
       for (const [name, value] of Object.entries(mergedCustomHeaders)) {
         if (isValidHeaderName(name) && isValidHeaderValue(value)) {
           responseHeaders[name] = value;
+          cacheableHeaders[name.toLowerCase()] = value;
         }
       }
 
-      res.writeHead(upstreamRes.statusCode || 502, responseHeaders);
-      upstreamRes.pipe(res);
+      const ccHeader = typeof upstreamRes.headers['cache-control'] === 'string'
+        ? upstreamRes.headers['cache-control']
+        : undefined;
+      const hasSetCookie = Boolean(upstreamRes.headers['set-cookie']);
+      const cacheTtlMs =
+        canCacheReq && statusCode === 200 && !hasSetCookie
+          ? this.parseCacheTtlMs(ccHeader, pathname)
+          : 0;
+
+      if (cacheTtlMs > 0 && method === 'GET') {
+        responseHeaders['x-ferroproxy-cache'] = 'MISS';
+        (res as http.ServerResponse).writeHead(statusCode, responseHeaders);
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let overflow = false;
+
+        upstreamRes.on('data', (chunk: Buffer) => {
+          (res as http.ServerResponse).write(chunk);
+          if (!overflow) {
+            totalBytes += chunk.length;
+            if (totalBytes <= MAX_CACHE_ENTRY_BYTES) {
+              chunks.push(chunk);
+            } else {
+              overflow = true;
+              chunks.length = 0;
+            }
+          }
+        });
+        upstreamRes.on('end', () => {
+          res.end();
+          if (!overflow && totalBytes > 0) {
+            const body = Buffer.concat(chunks, totalBytes);
+            this.setCachedAsset(cacheKey, {
+              statusCode,
+              headers: cacheableHeaders,
+              body,
+              expiresAt: Date.now() + cacheTtlMs,
+              sizeBytes: totalBytes,
+            });
+          }
+        });
+        upstreamRes.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+      } else {
+        (res as http.ServerResponse).writeHead(statusCode, responseHeaders);
+        upstreamRes.pipe(res as unknown as NodeJS.WritableStream);
+      }
     });
 
     upstreamReq.on('timeout', () => {
@@ -1214,15 +1549,20 @@ export class LiveProxyEngine {
     req.pipe(upstreamReq);
   }
 
-  private handleUpgrade(
+  private async handleUpgrade(
     req: http.IncomingMessage,
     clientSocket: net.Socket,
     head: Buffer,
     isTls: boolean
-  ): void {
+  ): Promise<void> {
     const clientIp = normalizeIp(req.socket.remoteAddress);
+    const rawHostHeader = extractRawHostHeader(req);
     const host = extractHostHeader(req);
     const rawUrl = req.url || '/';
+    const userAgent = String(req.headers['user-agent'] || '');
+    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined;
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+
     let pathname = '/';
     try {
       pathname = new URL(rawUrl, 'http://ferroproxy.local').pathname;
@@ -1237,10 +1577,19 @@ export class LiveProxyEngine {
       return;
     }
 
-    if (this.isBlockedByCrowdSec(clientIp)) {
-      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      clientSocket.destroy();
-      return;
+    if (this.crowdSecService && this.state.crowdsec.enabled && proxyHost.crowdsecEnabled !== false) {
+      const csDecision = await this.crowdSecService.evaluateRequest({
+        clientIp,
+        host,
+        method: 'GET',
+        uri: rawUrl,
+        userAgent,
+      });
+      if (csDecision.action !== 'allow') {
+        clientSocket.write(`HTTP/1.1 ${csDecision.statusCode} Forbidden\r\nConnection: close\r\n\r\n`);
+        clientSocket.destroy();
+        return;
+      }
     }
 
     if (this.geoIpService && this.state.geoIp?.enabled) {
@@ -1256,18 +1605,62 @@ export class LiveProxyEngine {
       }
     }
 
+    let wsInjectHeaders: Record<string, string> = {};
+    const wsStripHeaders = new Set<string>();
     if (proxyHost.accessListId) {
       const acl = this.state.accessLists.find((a) => a.id === proxyHost.accessListId);
       if (acl) {
-        const decision = checkAccessList(acl, clientIp, req.headers.authorization);
-        if (!decision.allowed) {
-          clientSocket.write(
-            decision.requireBasicAuth
-              ? 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="FerroProxy"\r\nConnection: close\r\n\r\n'
-              : 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'
-          );
-          clientSocket.destroy();
-          return;
+        if ((acl.authMode === 'forward_auth' || acl.authMode === 'oidc') && this.ssoService) {
+          const ipAllowed = evaluateAccessListIp(acl, clientIp);
+          if (!acl.satisfyAny && !ipAllowed) {
+            clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            clientSocket.destroy();
+            return;
+          }
+          if (!(acl.satisfyAny && acl.clients.length > 0 && ipAllowed)) {
+            const ssoOutcome =
+              acl.authMode === 'forward_auth'
+                ? await this.ssoService.evaluateForwardAuth({
+                    acl,
+                    clientIp,
+                    host,
+                    hostHeader: rawHostHeader || host,
+                    method: 'GET',
+                    rawUrl,
+                    isTls,
+                    cookieHeader,
+                    authorizationHeader: authHeader,
+                    acceptHeader: undefined,
+                  })
+                : await this.ssoService.evaluateOidc({
+                    acl,
+                    host,
+                    hostHeader: rawHostHeader || host,
+                    pathname,
+                    rawUrl,
+                    isTls,
+                    cookieHeader,
+                    acceptHeader: undefined,
+                  });
+            if (ssoOutcome.action !== 'allow') {
+              clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+              clientSocket.destroy();
+              return;
+            }
+            wsInjectHeaders = ssoOutcome.injectHeaders;
+            for (const h of ssoOutcome.stripHeaders) wsStripHeaders.add(h);
+          }
+        } else {
+          const decision = checkAccessList(acl, clientIp, authHeader);
+          if (!decision.allowed) {
+            clientSocket.write(
+              decision.requireBasicAuth
+                ? 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="FerroProxy"\r\nConnection: close\r\n\r\n'
+                : 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'
+            );
+            clientSocket.destroy();
+            return;
+          }
         }
       }
     }
@@ -1295,10 +1688,20 @@ export class LiveProxyEngine {
         if (!k || v === undefined) continue;
         if (!isValidHeaderName(k) || !isValidHeaderValue(v)) continue;
         const lower = k.toLowerCase();
-        if (lower === 'x-forwarded-for' || lower === 'x-forwarded-proto' || lower === 'x-real-ip') {
+        if (
+          lower === 'x-forwarded-for' ||
+          lower === 'x-forwarded-proto' ||
+          lower === 'x-real-ip' ||
+          wsStripHeaders.has(lower)
+        ) {
           continue;
         }
         lines.push(`${k}: ${v}`);
+      }
+      for (const [k, v] of Object.entries(wsInjectHeaders)) {
+        if (isValidHeaderName(k) && isValidHeaderValue(v)) {
+          lines.push(`${k}: ${v}`);
+        }
       }
       lines.push(`X-Forwarded-For: ${clientIp}`);
       lines.push(`X-Real-IP: ${clientIp}`);

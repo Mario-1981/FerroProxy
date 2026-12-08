@@ -20,6 +20,7 @@ interface LoginViewProps {
     user: AdminUser;
     clientIp: string;
     twoFaEmergencyDisabled?: boolean;
+    requires2faSetup?: boolean;
     state: ProxyState;
   }) => void;
 }
@@ -43,8 +44,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onToggleDark,
   onAuthenticated,
 }) => {
-  const [name, setName] = useState('Administrator');
-  const [email, setEmail] = useState('admin@meinedomain.de');
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [allowedIpsInput, setAllowedIpsInput] = useState('');
@@ -101,6 +102,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         user?: AdminUser;
         clientIp?: string;
         twoFaEmergencyDisabled?: boolean;
+        requires2faSetup?: boolean;
         state?: ProxyState;
         error?: string;
       };
@@ -133,6 +135,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         user: data.user,
         clientIp: data.clientIp || clientIp,
         twoFaEmergencyDisabled: Boolean(data.twoFaEmergencyDisabled),
+        requires2faSetup: Boolean(data.requires2faSetup),
         state: data.state,
       });
     } catch {
@@ -475,6 +478,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
+                    placeholder="Administrator"
                     className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                   />
                 </label>

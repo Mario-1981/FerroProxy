@@ -8,10 +8,13 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import QRCode from 'qrcode';
 import { issueAcmeCertificate, validatePemPair } from './server/acmeService.ts';
+import { BotProtectionService } from './server/botProtectionService.ts';
+import { CrowdSecService } from './server/crowdsecService.ts';
 import { GeoIpService } from './server/geoipService.ts';
 import type { MaxMindCredentials } from './server/geoipService.ts';
 import { PersistenceManager } from './server/persistence.ts';
 import { LiveProxyEngine } from './server/proxyEngine.ts';
+import { SsoService } from './server/ssoService.ts';
 import { INITIAL_PROXY_STATE } from './src/data/initialState.ts';
 import type {
   AccessList,
@@ -54,7 +57,7 @@ interface TokenPayload {
   sub: string;
   email: string;
   jti: string;
-  purpose: 'session' | '2fa_pending';
+  purpose: 'session' | '2fa_pending' | '2fa_setup_only';
   iat: number;
   exp: number;
 }
@@ -81,6 +84,7 @@ interface AuthedRequest extends Request {
   authUser?: AdminUser;
   authTokenJti?: string;
   authTokenExp?: number;
+  authTokenPurpose?: 'session' | '2fa_setup_only';
   clientIpNormalized?: string;
 }
 
@@ -101,6 +105,7 @@ const certPemStore = new Map<string, { fullchainPem: string; privkeyPem: string;
 const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher / auth.json)
 const certDnsTokenStore = new Map<string, string>(); // certId -> DNS-01 API-Token (nur serverseitig in auth.json)
 let geoipMaxMindCreds: MaxMindCredentials | null = null; // Nur serverseitig in auth.json (mode 0o600)
+let crowdsecStoredApiKey: string | null = null; // Optionaler LAPI-Key (nur serverseitig in auth.json, mode 0o600)
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 15;
 const CERT_EXPORT_WINDOW_MS = 60 * 1000;
@@ -144,6 +149,9 @@ function hydrateFromPersistence(): void {
     if (loadedAuth.geoipMaxMind?.accountId && loadedAuth.geoipMaxMind?.licenseKey) {
       geoipMaxMindCreds = loadedAuth.geoipMaxMind;
     }
+    if (typeof loadedAuth.crowdsecApiKey === 'string' && loadedAuth.crowdsecApiKey.trim()) {
+      crowdsecStoredApiKey = loadedAuth.crowdsecApiKey.trim();
+    }
   }
 }
 
@@ -152,10 +160,17 @@ hydrateFromPersistence();
 const geoIpService = new GeoIpService(persistence.dataDir);
 geoIpService.loadFromDisk(state.geoIp);
 
+const crowdSecService = new CrowdSecService(state.crowdsec, crowdsecStoredApiKey);
+const botProtectionService = new BotProtectionService(JWT_SECRET.toString('hex'));
+const ssoService = new SsoService(JWT_SECRET.toString('hex'));
+
 const proxyEngine = new LiveProxyEngine(state, certPemStore, {
   enabled: isProxyEnabled,
   dataDir: persistence.dataDir,
   geoIpService,
+  crowdSecService,
+  botProtectionService,
+  ssoService,
 });
 
 function persistAll(): void {
@@ -170,6 +185,7 @@ function persistAll(): void {
     certSyncTokens: [...certSyncTokenStore.entries()],
     certDnsTokens: [...certDnsTokenStore.entries()],
     geoipMaxMind: geoipMaxMindCreds,
+    crowdsecApiKey: crowdsecStoredApiKey,
   });
   for (const [certId, pem] of certPemStore.entries()) {
     persistence.writeCertFiles(certId, pem.fullchainPem, pem.privkeyPem);
@@ -557,7 +573,7 @@ function base64UrlToBuffer(input: string): Buffer {
 function signToken(
   user: AdminUser,
   ttlSeconds: number,
-  purpose: 'session' | '2fa_pending' = 'session'
+  purpose: 'session' | '2fa_pending' | '2fa_setup_only' = 'session'
 ): string {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
@@ -585,9 +601,13 @@ function signPending2faToken(user: AdminUser): string {
   return signToken(user, 300, '2fa_pending');
 }
 
+function sign2faSetupOnlyToken(user: AdminUser): string {
+  return signToken(user, 1800, '2fa_setup_only');
+}
+
 function verifyToken(
   token: string,
-  expectedPurpose: 'session' | '2fa_pending' = 'session'
+  expectedPurpose: 'session' | '2fa_pending' | '2fa_setup_only' | Array<'session' | '2fa_setup_only'> = 'session'
 ): TokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -603,12 +623,13 @@ function verifyToken(
     }
     const parsed = JSON.parse(base64UrlDecode(payload)) as TokenPayload;
     const nowSec = Math.floor(Date.now() / 1000);
+    const allowedPurposes = Array.isArray(expectedPurpose) ? expectedPurpose : [expectedPurpose];
     if (
       !parsed.sub ||
       !parsed.jti ||
       !parsed.exp ||
       parsed.exp < nowSec ||
-      parsed.purpose !== expectedPurpose
+      !allowedPurposes.includes(parsed.purpose as 'session' | '2fa_setup_only')
     ) {
       return null;
     }
@@ -1223,6 +1244,17 @@ function appendAudit(
   persistAndSyncProxy();
 }
 
+function isAllowedDuring2faSetup(reqPath: string): boolean {
+  return (
+    reqPath === '/api/v1/auth/me' ||
+    reqPath === '/api/v1/auth/logout' ||
+    reqPath === '/api/v1/auth/2fa/totp/setup' ||
+    reqPath === '/api/v1/auth/2fa/totp/confirm' ||
+    reqPath === '/api/v1/auth/2fa/webauthn/register/options' ||
+    reqPath === '/api/v1/auth/2fa/webauthn/register/verify'
+  );
+}
+
 function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const clientIp = normalizeClientIp(req);
   req.clientIpNormalized = clientIp;
@@ -1244,7 +1276,7 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
     return;
   }
 
-  const payload = verifyToken(token);
+  const payload = verifyToken(token, ['session', '2fa_setup_only']);
   if (!payload) {
     res.status(401).json({ error: 'Sitzung ungültig oder abgelaufen. Bitte erneut anmelden.' });
     return;
@@ -1269,10 +1301,187 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
     return;
   }
 
+  // Enforce global mandatory 2FA on all non-2FA-setup routes
+  const mustEnroll2fa =
+    Boolean(state.adminSecurity.require2fa) &&
+    !userHas2faEnrolled(user.id) &&
+    !is2faEmergencyDisabledFor(user.email);
+
+  if ((payload.purpose === '2fa_setup_only' || mustEnroll2fa) && !isAllowedDuring2faSetup(req.path)) {
+    res.status(403).json({
+      error: '2FA-Pflicht aktiv: Bitte zuerst Authenticator-App (TOTP) oder Sicherheitsschlüssel einrichten.',
+      requires2faSetup: true,
+    });
+    return;
+  }
+
   req.authUser = user;
   req.authTokenJti = payload.jti;
   req.authTokenExp = payload.exp;
+  req.authTokenPurpose = payload.purpose as 'session' | '2fa_setup_only';
   next();
+}
+
+async function executeCertSyncSource(
+  source: CertSyncSource,
+  actor: string,
+  clientIp: string
+): Promise<{
+  ok: boolean;
+  httpStatus: number;
+  syncedCount: number;
+  error?: string;
+  message?: string;
+}> {
+  const urlCheck = isSafeSyncBaseUrl(source.baseUrl);
+  if (!urlCheck.ok) {
+    source.lastSyncAt = new Date().toISOString();
+    source.lastSyncStatus = 'error';
+    source.lastSyncMessage = urlCheck.error;
+    return { ok: false, httpStatus: 400, syncedCount: 0, error: urlCheck.error };
+  }
+
+  const bearerToken = certSyncTokenStore.get(source.id) || (process.env[source.tokenEnv] || '').trim();
+  if (!bearerToken) {
+    const msg = `Kein API-Token hinterlegt (weder in der Quelle gespeichert noch über ${source.tokenEnv} gesetzt).`;
+    source.lastSyncAt = new Date().toISOString();
+    source.lastSyncStatus = 'error';
+    source.lastSyncMessage = msg;
+    return { ok: false, httpStatus: 400, syncedCount: 0, error: msg };
+  }
+
+  const syncUrl = new URL(`${urlCheck.normalized}/api/v1/cert-export/bundle/sync`);
+  if (source.domainFilter.length > 0) {
+    syncUrl.searchParams.set('domains', source.domainFilter.join(','));
+  }
+
+  try {
+    const response = await fetch(syncUrl.toString(), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        Accept: 'application/json',
+        'User-Agent': 'FerroProxy-CertSync/1.0',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!response.ok) {
+      let errDetail = `HTTP ${response.status}`;
+      try {
+        const errJson = (await response.json()) as { error?: string };
+        if (errJson?.error) errDetail = `${errDetail}: ${errJson.error}`;
+      } catch {
+        // ignore non-JSON body
+      }
+      source.lastSyncAt = new Date().toISOString();
+      source.lastSyncStatus = 'error';
+      source.lastSyncMessage = errDetail;
+      return {
+        ok: false,
+        httpStatus: 502,
+        syncedCount: 0,
+        error: `Remote-FerroProxy antwortete mit ${errDetail}`,
+      };
+    }
+
+    const payload = (await response.json()) as {
+      certificates?: Array<{
+        id?: string;
+        niceName?: string;
+        domainNames?: string[];
+        issuedAt?: string;
+        expiresAt?: string;
+        fingerprint?: string;
+        etag?: string;
+        fullchainPem?: string;
+        privkeyPem?: string;
+      }>;
+    };
+
+    const incomingCerts = Array.isArray(payload.certificates) ? payload.certificates : [];
+    let syncedCount = 0;
+
+    for (const item of incomingCerts) {
+      const domains = Array.isArray(item.domainNames)
+        ? item.domainNames.map((d) => String(d).trim().toLowerCase()).filter((d) => isSafeDomainPattern(d))
+        : [];
+      if (domains.length === 0) continue;
+
+      const fullchainPem = typeof item.fullchainPem === 'string' ? item.fullchainPem.trim() : '';
+      const privkeyPem = typeof item.privkeyPem === 'string' ? item.privkeyPem.trim() : '';
+      if (!fullchainPem.includes('-----BEGIN CERTIFICATE-----')) continue;
+
+      const slug = domains[0].replace(/[^a-z0-9.-]/gi, '_');
+      const syncedId = `cert-sync-${source.id.slice(-6)}-${String(item.id || slug).replace(/[^a-z0-9_-]/gi, '')}`;
+      const baseDir = source.targetDir.replace(/\/+$/, '');
+      const certPath = `${baseDir}/${slug}/fullchain.pem`;
+      const keyPath = `${baseDir}/${slug}/privkey.pem`;
+      if (!isSafePemPath(certPath) || !isSafePemPath(keyPath)) continue;
+
+      const nextCert: TlsCertificate = {
+        id: syncedId,
+        niceName: `${item.niceName || domains[0]} (Sync: ${source.name})`,
+        provider: 'synced',
+        domainNames: domains,
+        autoRenew: false,
+        issuedAt: String(item.issuedAt || new Date().toISOString().slice(0, 10)),
+        expiresAt: String(item.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)),
+        fingerprint: item.fingerprint ? String(item.fingerprint) : computePemFingerprint(fullchainPem),
+        certPath,
+        keyPath,
+        syncedFromSourceId: source.id,
+        syncedFromName: source.name,
+        hasPemMaterial: Boolean(privkeyPem),
+      };
+
+      const fullchainNorm = `${fullchainPem}\n`;
+      const privkeyNorm = privkeyPem ? `${privkeyPem}\n` : '';
+      certPemStore.set(syncedId, {
+        fullchainPem: fullchainNorm,
+        privkeyPem: privkeyNorm,
+        etag: String(item.etag || sha256Hex(`${fullchainNorm}\n${nextCert.expiresAt}`)),
+      });
+
+      const existingIdx = state.certificates.findIndex((c) => c.id === syncedId);
+      if (existingIdx >= 0) {
+        state.certificates[existingIdx] = nextCert;
+      } else {
+        state.certificates = [nextCert, ...state.certificates];
+      }
+      syncedCount += 1;
+    }
+
+    source.lastSyncAt = new Date().toISOString();
+    source.lastSyncStatus = 'ok';
+    source.syncedCount = syncedCount;
+    source.lastSyncMessage =
+      syncedCount > 0
+        ? `${syncedCount} Zertifikat${syncedCount === 1 ? '' : 'e'} erfolgreich übernommen.`
+        : 'Verbindung OK, aber keine passenden Zertifikate gefunden.';
+
+    appendAudit(
+      actor,
+      clientIp,
+      'FerroProxy-Zertifikate synchronisiert',
+      'Zertifikat',
+      `${source.name} (${syncedCount} Zertifikate)`
+    );
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      syncedCount,
+      message: source.lastSyncMessage,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Verbindung zum Remote-FerroProxy fehlgeschlagen.';
+    source.lastSyncAt = new Date().toISOString();
+    source.lastSyncStatus = 'error';
+    source.lastSyncMessage = msg;
+    return { ok: false, httpStatus: 502, syncedCount: 0, error: `Sync fehlgeschlagen: ${msg}` };
+  }
 }
 
 function buildApp(): express.Express {
@@ -1509,6 +1718,9 @@ function buildApp(): express.Express {
         );
       }
 
+      const requires2faSetup =
+        Boolean(state.adminSecurity.require2fa) && !twoFaEnrolled && !twoFaBypassed;
+
       resetAuthRateLimit(clientIp);
       authenticatedUser.lastLoginAt = nowStamp();
       appendAudit(
@@ -1516,16 +1728,21 @@ function buildApp(): express.Express {
         clientIp,
         twoFaEnrolled && twoFaBypassed
           ? `${auditLabel} (2FA-Notfall-Bypass via Env)`
-          : auditLabel,
+          : requires2faSetup
+            ? `${auditLabel} (2FA-Ersteinrichtung erforderlich)`
+            : auditLabel,
         'Sicherheit',
         authenticatedUser.email
       );
-      const token = signSessionToken(authenticatedUser, state.adminSecurity.sessionTtlHours);
+      const token = requires2faSetup
+        ? sign2faSetupOnlyToken(authenticatedUser)
+        : signSessionToken(authenticatedUser, state.adminSecurity.sessionTtlHours);
       res.json({
         token,
         user: { ...authenticatedUser, ...getUser2faMeta(authenticatedUser.id) },
         clientIp,
         twoFaEmergencyDisabled: twoFaBypassed,
+        requires2faSetup,
         state,
       });
     };
@@ -1814,8 +2031,14 @@ function buildApp(): express.Express {
       user.email
     );
 
+    const upgradedToken =
+      req.authTokenPurpose === '2fa_setup_only'
+        ? signSessionToken(user, state.adminSecurity.sessionTtlHours)
+        : undefined;
+
     res.json({
       backupCodes,
+      ...(upgradedToken ? { token: upgradedToken } : {}),
       user: findAdminById(user.id) || user,
       state,
     });
@@ -1989,8 +2212,14 @@ function buildApp(): express.Express {
           user.email
         );
 
+        const upgradedToken =
+          req.authTokenPurpose === '2fa_setup_only'
+            ? signSessionToken(user, state.adminSecurity.sessionTtlHours)
+            : undefined;
+
         res.status(201).json({
           key: newKey,
+          ...(upgradedToken ? { token: upgradedToken } : {}),
           user: findAdminById(user.id) || user,
           state,
         });
@@ -2049,10 +2278,14 @@ function buildApp(): express.Express {
 
   app.get('/api/v1/auth/me', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const freshUser = findAdminById(req.authUser!.id) || req.authUser!;
+    const twoFaBypassed = is2faEmergencyDisabledFor(freshUser.email);
+    const requires2faSetup =
+      Boolean(state.adminSecurity.require2fa) && !userHas2faEnrolled(freshUser.id) && !twoFaBypassed;
     res.json({
       user: freshUser,
       clientIp: req.clientIpNormalized,
-      twoFaEmergencyDisabled: is2faEmergencyDisabledFor(freshUser.email),
+      twoFaEmergencyDisabled: twoFaBypassed,
+      requires2faSetup,
       state,
     });
   });
@@ -3294,152 +3527,21 @@ function buildApp(): express.Express {
       return;
     }
 
-    const urlCheck = isSafeSyncBaseUrl(source.baseUrl);
-    if (!urlCheck.ok) {
-      source.lastSyncAt = new Date().toISOString();
-      source.lastSyncStatus = 'error';
-      source.lastSyncMessage = urlCheck.error;
-      res.status(400).json({ error: urlCheck.error, state });
+    const result = await executeCertSyncSource(
+      source,
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1'
+    );
+    if (!result.ok) {
+      res.status(result.httpStatus).json({ error: result.error, state });
       return;
     }
-
-    const bearerToken = certSyncTokenStore.get(source.id) || (process.env[source.tokenEnv] || '').trim();
-    if (!bearerToken) {
-      const msg = `Kein API-Token hinterlegt (weder in der Quelle gespeichert noch über ${source.tokenEnv} gesetzt).`;
-      source.lastSyncAt = new Date().toISOString();
-      source.lastSyncStatus = 'error';
-      source.lastSyncMessage = msg;
-      res.status(400).json({ error: msg, state });
-      return;
-    }
-
-    const syncUrl = new URL(`${urlCheck.normalized}/api/v1/cert-export/bundle/sync`);
-    if (source.domainFilter.length > 0) {
-      syncUrl.searchParams.set('domains', source.domainFilter.join(','));
-    }
-
-    try {
-      const response = await fetch(syncUrl.toString(), {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${bearerToken}`,
-          Accept: 'application/json',
-          'User-Agent': 'FerroProxy-CertSync/1.0',
-        },
-        redirect: 'error',
-        signal: AbortSignal.timeout(8000),
-      });
-
-      if (!response.ok) {
-        let errDetail = `HTTP ${response.status}`;
-        try {
-          const errJson = (await response.json()) as { error?: string };
-          if (errJson?.error) errDetail = `${errDetail}: ${errJson.error}`;
-        } catch {
-          // ignore non-JSON body
-        }
-        source.lastSyncAt = new Date().toISOString();
-        source.lastSyncStatus = 'error';
-        source.lastSyncMessage = errDetail;
-        res.status(502).json({ error: `Remote-FerroProxy antwortete mit ${errDetail}`, state });
-        return;
-      }
-
-      const payload = (await response.json()) as {
-        certificates?: Array<{
-          id?: string;
-          niceName?: string;
-          domainNames?: string[];
-          issuedAt?: string;
-          expiresAt?: string;
-          fingerprint?: string;
-          etag?: string;
-          fullchainPem?: string;
-          privkeyPem?: string;
-        }>;
-      };
-
-      const incomingCerts = Array.isArray(payload.certificates) ? payload.certificates : [];
-      let syncedCount = 0;
-
-      for (const item of incomingCerts) {
-        const domains = Array.isArray(item.domainNames)
-          ? item.domainNames.map((d) => String(d).trim().toLowerCase()).filter((d) => isSafeDomainPattern(d))
-          : [];
-        if (domains.length === 0) continue;
-
-        const fullchainPem = typeof item.fullchainPem === 'string' ? item.fullchainPem.trim() : '';
-        const privkeyPem = typeof item.privkeyPem === 'string' ? item.privkeyPem.trim() : '';
-        if (!fullchainPem.includes('-----BEGIN CERTIFICATE-----')) continue;
-
-        const slug = domains[0].replace(/[^a-z0-9.-]/gi, '_');
-        const syncedId = `cert-sync-${source.id.slice(-6)}-${String(item.id || slug).replace(/[^a-z0-9_-]/gi, '')}`;
-        const baseDir = source.targetDir.replace(/\/+$/, '');
-        const certPath = `${baseDir}/${slug}/fullchain.pem`;
-        const keyPath = `${baseDir}/${slug}/privkey.pem`;
-        if (!isSafePemPath(certPath) || !isSafePemPath(keyPath)) continue;
-
-        const nextCert: TlsCertificate = {
-          id: syncedId,
-          niceName: `${item.niceName || domains[0]} (Sync: ${source.name})`,
-          provider: 'synced',
-          domainNames: domains,
-          autoRenew: false,
-          issuedAt: String(item.issuedAt || new Date().toISOString().slice(0, 10)),
-          expiresAt: String(item.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)),
-          fingerprint: item.fingerprint ? String(item.fingerprint) : computePemFingerprint(fullchainPem),
-          certPath,
-          keyPath,
-          syncedFromSourceId: source.id,
-          syncedFromName: source.name,
-          hasPemMaterial: Boolean(privkeyPem),
-        };
-
-        const fullchainNorm = `${fullchainPem}\n`;
-        const privkeyNorm = privkeyPem ? `${privkeyPem}\n` : '';
-        certPemStore.set(syncedId, {
-          fullchainPem: fullchainNorm,
-          privkeyPem: privkeyNorm,
-          etag: String(item.etag || sha256Hex(`${fullchainNorm}\n${nextCert.expiresAt}`)),
-        });
-
-        const existingIdx = state.certificates.findIndex((c) => c.id === syncedId);
-        if (existingIdx >= 0) {
-          state.certificates[existingIdx] = nextCert;
-        } else {
-          state.certificates = [nextCert, ...state.certificates];
-        }
-        syncedCount += 1;
-      }
-
-      source.lastSyncAt = new Date().toISOString();
-      source.lastSyncStatus = 'ok';
-      source.syncedCount = syncedCount;
-      source.lastSyncMessage =
-        syncedCount > 0
-          ? `${syncedCount} Zertifikat${syncedCount === 1 ? '' : 'e'} erfolgreich übernommen.`
-          : 'Verbindung OK, aber keine passenden Zertifikate gefunden.';
-
-      appendAudit(
-        req.authUser!.email,
-        req.clientIpNormalized || '127.0.0.1',
-        'FerroProxy-Zertifikate synchronisiert',
-        'Zertifikat',
-        `${source.name} (${syncedCount} Zertifikate)`
-      );
-      res.json({
-        state,
-        syncedCount,
-        status: source.lastSyncStatus,
-        message: source.lastSyncMessage,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Verbindung zum Remote-FerroProxy fehlgeschlagen.';
-      source.lastSyncAt = new Date().toISOString();
-      source.lastSyncStatus = 'error';
-      source.lastSyncMessage = msg;
-      res.status(502).json({ error: `Sync fehlgeschlagen: ${msg}`, state });
-    }
+    res.json({
+      state,
+      syncedCount: result.syncedCount,
+      status: source.lastSyncStatus,
+      message: result.message,
+    });
   });
 
   app.post('/api/v1/access-lists', requireAdminAuth, (req: AuthedRequest, res: Response) => {
@@ -3589,8 +3691,33 @@ function buildApp(): express.Express {
     res.json(state);
   });
 
+  app.get('/api/v1/crowdsec/status', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
+    res.json({
+      status: crowdSecService.getStatus(),
+      liveDecisions: crowdSecService.getLiveDecisionsSnapshot(100),
+    });
+  });
+
+  app.post('/api/v1/crowdsec/sync', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    const result = await crowdSecService.syncStreamNow(true);
+    if (result.ok) {
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        'CrowdSec LAPI manuell synchronisiert',
+        'CrowdSec',
+        result.message
+      );
+    }
+    res.status(result.ok ? 200 : 502).json({
+      ...result,
+      status: crowdSecService.getStatus(),
+      liveDecisions: crowdSecService.getLiveDecisionsSnapshot(100),
+    });
+  });
+
   app.put('/api/v1/crowdsec', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    const incoming = req.body as Partial<CrowdSecConfig>;
+    const incoming = req.body as Partial<CrowdSecConfig> & { apiKey?: string };
     const isHttpUrl = (val: string): boolean => {
       try {
         const parsed = new URL(val);
@@ -3613,13 +3740,22 @@ function buildApp(): express.Express {
     if (enabled && !/^[A-Z][A-Z0-9_]*$/.test(apiKeyEnv)) {
       res.status(400).json({
         error:
-          'Der CrowdSec API-Key darf nicht im Klartext gespeichert werden — bitte nur den Namen der Umgebungsvariable (z. B. CROWDSEC_LAPI_KEY) angeben.',
+          'Bitte einen gültigen Namen für die Umgebungsvariable (z. B. CROWDSEC_LAPI_KEY) angeben.',
       });
       return;
     }
     if (enabled && appsecEnabled && !isHttpUrl(appsecUrl)) {
       res.status(400).json({ error: 'Bitte eine gültige CrowdSec AppSec-URL (http:// oder https://) angeben.' });
       return;
+    }
+
+    // Optional server-side LAPI key saved only in auth.json (mode 0o600), never returned to client
+    if (typeof incoming.apiKey === 'string') {
+      const trimmedKey = incoming.apiKey.trim();
+      if (trimmedKey.length > 0) {
+        crowdsecStoredApiKey = trimmedKey;
+        crowdSecService.setStoredApiKey(trimmedKey);
+      }
     }
 
     const updateFrequencySecs = Math.min(300, Math.max(5, Math.round(Number(incoming.updateFrequencySecs) || 10)));
@@ -3664,6 +3800,8 @@ function buildApp(): express.Express {
       whitelistCidrs,
       decisions,
     };
+
+    crowdSecService.updateConfig(state.crowdsec);
 
     appendAudit(
       req.authUser!.email,
@@ -4131,6 +4269,7 @@ export class ErrorOverlay {}
   let initialRenewTimer: NodeJS.Timeout | null = null;
   let initialGeoIpTimer: NodeJS.Timeout | null = null;
   let dailyGeoIpTimer: NodeJS.Timeout | null = null;
+  let certSyncTimer: NodeJS.Timeout | null = null;
 
   const runAutoRenewalCheck = async () => {
     if (!isProxyEnabled) return;
@@ -4208,7 +4347,21 @@ export class ErrorOverlay {}
     }
   };
 
+  const runScheduledCertSync = async () => {
+    if (!state.certSync?.enabled) return;
+    const nowMs = Date.now();
+    for (const source of state.certSync.sources || []) {
+      if (!source.enabled) continue;
+      const intervalMs = Math.max(5, source.syncIntervalMins || 60) * 60_000;
+      const lastMs = source.lastSyncAt ? new Date(source.lastSyncAt).getTime() : 0;
+      if (lastMs > 0 && nowMs - lastMs < intervalMs) continue;
+      await executeCertSyncSource(source, 'Cert-Sync Timer', '127.0.0.1');
+    }
+  };
+
   if (isProxyEnabled) {
+    crowdSecService.start();
+
     initialRenewTimer = setTimeout(() => void runAutoRenewalCheck(), 2 * 60 * 1000);
     initialRenewTimer.unref?.();
     autoRenewTimer = setInterval(() => void runAutoRenewalCheck(), 12 * 60 * 60 * 1000);
@@ -4218,13 +4371,18 @@ export class ErrorOverlay {}
     initialGeoIpTimer.unref?.();
     dailyGeoIpTimer = setInterval(() => void runGeoIpAutoUpdate(), 24 * 60 * 60 * 1000);
     dailyGeoIpTimer.unref?.();
+
+    certSyncTimer = setInterval(() => void runScheduledCertSync(), 60 * 1000);
+    certSyncTimer.unref?.();
   }
 
   const shutdown = async () => {
+    crowdSecService.stop();
     if (initialRenewTimer) clearTimeout(initialRenewTimer);
     if (autoRenewTimer) clearInterval(autoRenewTimer);
     if (initialGeoIpTimer) clearTimeout(initialGeoIpTimer);
     if (dailyGeoIpTimer) clearInterval(dailyGeoIpTimer);
+    if (certSyncTimer) clearInterval(certSyncTimer);
     await proxyEngine.stop();
     httpServer.close(() => process.exit(0));
   };
