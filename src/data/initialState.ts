@@ -55,8 +55,8 @@ export const INITIAL_PROXY_STATE: ProxyState = {
   },
   geoIp: {
     enabled: true,
-    provider: 'maxmind_geolite2',
-    dbPath: '/data/geoip/GeoLite2-Country.mmdb',
+    provider: 'dbip_lite',
+    dbPath: '/data/geoip/dbip-country-lite.mmdb',
     asnDbPath: '',
     mode: 'blocklist',
     countries: ['CN', 'RU', 'KP', 'IR'],
@@ -67,7 +67,7 @@ export const INITIAL_PROXY_STATE: ProxyState = {
     blockHttpStatus: 403,
     injectCountryHeader: true,
     countryHeaderName: 'X-GeoIP-Country',
-    autoUpdateContainer: false,
+    autoUpdateContainer: true,
   },
   users: [],
   certificates: [

@@ -44,7 +44,7 @@
 ### Sicherheit & Zugriffskontrolle
 - **Admin-Authentifizierung:** Ersteinrichtung über die Web-UI oder per Umgebungsvariablen, Passwort-Hashing, signierte JWT-Sessions, globale & benutzerspezifische **Admin-IP-Allowlists** sowie Brute-Force-Rate-Limiting.
 - **Zwei-Faktor-Authentifizierung (2FA):** TOTP (Authenticator-App mit QR-Code) und WebAuthn / Passkeys / FIDO2-Sicherheitsschlüssel.
-- **Schutzmodule:** Zugriffslisten (HTTP Basic Auth + IPv4/IPv6-CIDR), GeoIP-Länderfilter, CrowdSec-Regeln, Exploit-Filter und lückenloses Audit-Log.
+- **Schutzmodule:** Zugriffslisten (HTTP Basic Auth + IPv4/IPv6-CIDR), **Live-GeoIP-Länder- & ASN-Blocker** (mit automatischem Download & Update von kostenlosem **DB-IP Lite** oder **MaxMind GeoLite2** `.mmdb` unter `/data/geoip`), CrowdSec-Regeln, Exploit-Filter und lückenloses Audit-Log.
 - **Persistenz & Zero-Downtime-Reload:** Alle Routen, Zertifikate, Benutzer und 2FA-Daten werden atomar unter `/data/config` gespeichert; jede Änderung in der Web-UI wird ohne Container-Neustart sofort aktiv.
 
 ---

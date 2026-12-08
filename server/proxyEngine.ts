@@ -19,6 +19,7 @@ import type {
   StreamRule,
   WellKnownEntry,
 } from '../src/types/proxy.ts';
+import type { GeoIpService } from './geoipService.ts';
 
 export interface CertPemRecord {
   fullchainPem: string;
@@ -347,6 +348,7 @@ interface ManagedStream {
 export class LiveProxyEngine {
   private readonly enabled: boolean;
   private readonly dataDir: string | null;
+  private readonly geoIpService: GeoIpService | null;
   private state: ProxyState;
   private certPems: Map<string, CertPemRecord>;
 
@@ -381,12 +383,13 @@ export class LiveProxyEngine {
   constructor(
     initialState: ProxyState,
     certPems: Map<string, CertPemRecord>,
-    options: { enabled: boolean; dataDir: string | null }
+    options: { enabled: boolean; dataDir: string | null; geoIpService?: GeoIpService | null }
   ) {
     this.state = initialState;
     this.certPems = certPems;
     this.enabled = options.enabled;
     this.dataDir = options.dataDir;
+    this.geoIpService = options.geoIpService ?? null;
     this.httpStatus.port = initialState.httpPort;
     this.httpsStatus.port = initialState.httpsPort;
   }
@@ -1039,6 +1042,24 @@ export class LiveProxyEngine {
       return;
     }
 
+    // 7b. Live GeoIP Country / ASN Blocker (runs after ACME HTTP-01 so Let's Encrypt is never blocked)
+    let resolvedGeoCountry: string | null = null;
+    if (this.geoIpService && this.state.geoIp?.enabled) {
+      const geoDecision = this.geoIpService.evaluateRequest(
+        clientIp,
+        this.state.geoIp,
+        proxyHost.geoIp
+      );
+      resolvedGeoCountry = geoDecision.countryCode;
+      if (geoDecision.blocked) {
+        res.statusCode = geoDecision.statusCode;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(`${geoDecision.statusCode} Blocked by GeoIP`);
+        return;
+      }
+    }
+
     // 8. Access List (IP CIDR + Basic Auth)
     if (proxyHost.accessListId) {
       const acl = this.state.accessLists.find((a) => a.id === proxyHost.accessListId);
@@ -1099,11 +1120,24 @@ export class LiveProxyEngine {
     }
 
     // 11. Forward HTTP/HTTPS request to upstream
+    const geoHeaderName =
+      this.state.geoIp?.injectCountryHeader &&
+      isValidHeaderName(this.state.geoIp.countryHeaderName || '')
+        ? this.state.geoIp.countryHeaderName
+        : null;
+    const geoHeaderLower = geoHeaderName ? geoHeaderName.toLowerCase() : null;
+
     const outgoingHeaders: http.OutgoingHttpHeaders = {};
     for (const [k, v] of Object.entries(req.headers)) {
       const lower = k.toLowerCase();
       if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+      // Anti-Spoofing: strip client-supplied GeoIP country header before setting verified value
+      if (geoHeaderLower && lower === geoHeaderLower) continue;
       if (v !== undefined) outgoingHeaders[k] = v;
+    }
+
+    if (geoHeaderName && resolvedGeoCountry) {
+      outgoingHeaders[geoHeaderName] = resolvedGeoCountry;
     }
 
     const existingXff = req.headers['x-forwarded-for'];
@@ -1207,6 +1241,19 @@ export class LiveProxyEngine {
       clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       clientSocket.destroy();
       return;
+    }
+
+    if (this.geoIpService && this.state.geoIp?.enabled) {
+      const geoDecision = this.geoIpService.evaluateRequest(
+        clientIp,
+        this.state.geoIp,
+        proxyHost.geoIp
+      );
+      if (geoDecision.blocked) {
+        clientSocket.write(`HTTP/1.1 ${geoDecision.statusCode} Forbidden\r\nConnection: close\r\n\r\n`);
+        clientSocket.destroy();
+        return;
+      }
     }
 
     if (proxyHost.accessListId) {

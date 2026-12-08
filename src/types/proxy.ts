@@ -107,6 +107,34 @@ export interface GeoIpConfig {
   injectCountryHeader: boolean;
   countryHeaderName: string;
   autoUpdateContainer: boolean;
+  maxmindAccountId?: string;
+  hasMaxMindLicenseKey?: boolean;
+}
+
+export interface GeoIpRuntimeStatus {
+  countryDbLoaded: boolean;
+  countryDbPath: string;
+  countryDbBuildDate: string | null;
+  countryDbType: string | null;
+  countryDbSizeBytes: number | null;
+  asnDbLoaded: boolean;
+  asnDbBuildDate: string | null;
+  lastUpdatedAt: string | null;
+  lastUpdateError: string | null;
+  updating: boolean;
+  blockedRequestsTotal: number;
+}
+
+export interface GeoIpLookupResponse {
+  ip: string;
+  isPrivate: boolean;
+  countryCode: string | null;
+  countryName: string | null;
+  asn: number | null;
+  asnOrg: string | null;
+  databaseLoaded: boolean;
+  blocked?: boolean;
+  reason?: string;
 }
 
 export type CrowdSecMode = 'stream' | 'live';

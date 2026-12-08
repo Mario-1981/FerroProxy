@@ -19,6 +19,7 @@ export interface PersistedAuthData {
   certPems: Array<[string, { fullchainPem: string; privkeyPem: string; etag: string }]>;
   certSyncTokens: Array<[string, string]>;
   certDnsTokens?: Array<[string, string]>;
+  geoipMaxMind?: { accountId: string; licenseKey: string } | null;
 }
 
 export class PersistenceManager {
@@ -39,8 +40,10 @@ export class PersistenceManager {
       try {
         const configDir = this.resolveInside('config');
         const certsDir = this.resolveInside('certs');
+        const geoipDir = this.resolveInside('geoip');
         fs.mkdirSync(configDir, { recursive: true, mode: 0o750 });
         fs.mkdirSync(certsDir, { recursive: true, mode: 0o750 });
+        fs.mkdirSync(geoipDir, { recursive: true, mode: 0o750 });
         fs.accessSync(configDir, fs.constants.W_OK);
         this.active = true;
       } catch (err) {

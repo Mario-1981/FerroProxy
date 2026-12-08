@@ -539,7 +539,9 @@ export default function App() {
     return res.error || 'Fehler beim Speichern.';
   };
 
-  const handleSaveGeoIp = async (cfg: GeoIpConfig): Promise<string | null> => {
+  const handleSaveGeoIp = async (
+    cfg: GeoIpConfig & { maxmindLicenseKey?: string }
+  ): Promise<string | null> => {
     const res = await apiRequest('/api/v1/geoip', 'PUT', cfg);
     if (res.ok) {
       showToast(cfg.enabled ? 'GeoIP-Blocker gespeichert' : 'GeoIP-Blocker deaktiviert');
@@ -749,7 +751,11 @@ export default function App() {
               <CrowdSecView crowdsec={state.crowdsec} onSave={handleSaveCrowdSec} />
             )}
             {activeSection === 'geoip' && (
-              <GeoIpView geoIp={state.geoIp} onSave={handleSaveGeoIp} />
+              <GeoIpView
+                geoIp={state.geoIp}
+                authToken={authToken}
+                onSave={handleSaveGeoIp}
+              />
             )}
             {activeSection === 'users' && (
               <UsersAccessControlView

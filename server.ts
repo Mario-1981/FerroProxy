@@ -8,6 +8,8 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import QRCode from 'qrcode';
 import { issueAcmeCertificate, validatePemPair } from './server/acmeService.ts';
+import { GeoIpService } from './server/geoipService.ts';
+import type { MaxMindCredentials } from './server/geoipService.ts';
 import { PersistenceManager } from './server/persistence.ts';
 import { LiveProxyEngine } from './server/proxyEngine.ts';
 import { INITIAL_PROXY_STATE } from './src/data/initialState.ts';
@@ -98,6 +100,7 @@ const certExportRateLimiter = new Map<string, { count: number; resetAt: number }
 const certPemStore = new Map<string, { fullchainPem: string; privkeyPem: string; etag: string }>();
 const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher / auth.json)
 const certDnsTokenStore = new Map<string, string>(); // certId -> DNS-01 API-Token (nur serverseitig in auth.json)
+let geoipMaxMindCreds: MaxMindCredentials | null = null; // Nur serverseitig in auth.json (mode 0o600)
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 15;
 const CERT_EXPORT_WINDOW_MS = 60 * 1000;
@@ -138,14 +141,21 @@ function hydrateFromPersistence(): void {
     for (const [k, v] of loadedAuth.certPems || []) certPemStore.set(k, v);
     for (const [k, v] of loadedAuth.certSyncTokens || []) certSyncTokenStore.set(k, v);
     for (const [k, v] of loadedAuth.certDnsTokens || []) certDnsTokenStore.set(k, v);
+    if (loadedAuth.geoipMaxMind?.accountId && loadedAuth.geoipMaxMind?.licenseKey) {
+      geoipMaxMindCreds = loadedAuth.geoipMaxMind;
+    }
   }
 }
 
 hydrateFromPersistence();
 
+const geoIpService = new GeoIpService(persistence.dataDir);
+geoIpService.loadFromDisk(state.geoIp);
+
 const proxyEngine = new LiveProxyEngine(state, certPemStore, {
   enabled: isProxyEnabled,
   dataDir: persistence.dataDir,
+  geoIpService,
 });
 
 function persistAll(): void {
@@ -159,6 +169,7 @@ function persistAll(): void {
     certPems: [...certPemStore.entries()],
     certSyncTokens: [...certSyncTokenStore.entries()],
     certDnsTokens: [...certDnsTokenStore.entries()],
+    geoipMaxMind: geoipMaxMindCreds,
   });
   for (const [certId, pem] of certPemStore.entries()) {
     persistence.writeCertFiles(certId, pem.fullchainPem, pem.privkeyPem);
@@ -3664,22 +3675,61 @@ function buildApp(): express.Express {
     res.json(state);
   });
 
+  app.get('/api/v1/geoip/status', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
+    res.json(geoIpService.getStatus());
+  });
+
+  app.post('/api/v1/geoip/update', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const status = await geoIpService.updateDatabases(state.geoIp, geoipMaxMindCreds);
+      appendAudit(
+        req.authUser!.email,
+        req.clientIpNormalized || '127.0.0.1',
+        'GeoIP-Datenbank aktualisiert',
+        'GeoIP',
+        `${status.countryDbType || state.geoIp.provider} (Stand: ${status.countryDbBuildDate || 'aktuell'})`
+      );
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(422).json({
+        ok: false,
+        error: (err as Error).message,
+        status: geoIpService.getStatus(),
+      });
+    }
+  });
+
+  app.get('/api/v1/geoip/lookup', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const ip = String(req.query.ip || '').trim();
+    if (!ip || ip.length > 64) {
+      res.status(400).json({ error: 'Bitte eine gültige IPv4- oder IPv6-Adresse angeben.' });
+      return;
+    }
+    const lookup = geoIpService.lookupIp(ip);
+    const decision = geoIpService.evaluateRequest(ip, state.geoIp);
+    res.json({
+      ...lookup,
+      blocked: decision.blocked,
+      reason: decision.reason,
+    });
+  });
+
   app.put('/api/v1/geoip', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    const incoming = req.body as Partial<GeoIpConfig>;
+    const incoming = req.body as Partial<GeoIpConfig> & { maxmindLicenseKey?: string };
     const isSafeMmdbPath = (val: string): boolean => {
       if (!val || val.includes('..') || val.includes('\0')) return false;
       return /^[A-Za-z0-9_./-]+\.mmdb$/.test(val);
     };
 
     const enabled = Boolean(incoming.enabled);
-    const dbPath = (incoming.dbPath || '/data/geoip/GeoLite2-Country.mmdb').trim();
+    const dbPath = (incoming.dbPath || '/data/geoip/dbip-country-lite.mmdb').trim();
     const asnDbPath = (incoming.asnDbPath || '').trim();
     const countryHeaderName = (incoming.countryHeaderName || 'X-GeoIP-Country').trim();
 
     if (enabled && !isSafeMmdbPath(dbPath)) {
       res.status(400).json({
         error:
-          'Ungültiger Datenbankpfad: Bitte einen sicheren Pfad ohne ".." angeben, der auf ".mmdb" endet (z. B. /data/geoip/GeoLite2-Country.mmdb).',
+          'Ungültiger Datenbankpfad: Bitte einen sicheren Pfad ohne ".." angeben, der auf ".mmdb" endet (z. B. /data/geoip/dbip-country-lite.mmdb).',
       });
       return;
     }
@@ -3702,7 +3752,7 @@ function buildApp(): express.Express {
 
     const validProviders = new Set(['maxmind_geolite2', 'dbip_lite', 'custom_mmdb']);
     const provider = (
-      validProviders.has(String(incoming.provider)) ? incoming.provider : 'maxmind_geolite2'
+      validProviders.has(String(incoming.provider)) ? incoming.provider : 'dbip_lite'
     ) as GeoIpConfig['provider'];
     const mode: GeoIpConfig['mode'] = incoming.mode === 'allowlist' ? 'allowlist' : 'blocklist';
     const unknownCountryAction: GeoIpConfig['unknownCountryAction'] =
@@ -3735,6 +3785,19 @@ function buildApp(): express.Express {
       ? incoming.bypassCidrs.map((c) => String(c).trim()).filter(Boolean).slice(0, 60)
       : [];
 
+    const incomingAccountId =
+      typeof incoming.maxmindAccountId === 'string'
+        ? incoming.maxmindAccountId.trim().slice(0, 64)
+        : state.geoIp.maxmindAccountId || '';
+    const incomingLicenseKey =
+      typeof incoming.maxmindLicenseKey === 'string' ? incoming.maxmindLicenseKey.trim() : '';
+    if (incomingAccountId || incomingLicenseKey) {
+      geoipMaxMindCreds = {
+        accountId: incomingAccountId || geoipMaxMindCreds?.accountId || '',
+        licenseKey: incomingLicenseKey || geoipMaxMindCreds?.licenseKey || '',
+      };
+    }
+
     state.geoIp = {
       enabled,
       provider,
@@ -3750,7 +3813,13 @@ function buildApp(): express.Express {
       injectCountryHeader: incoming.injectCountryHeader !== false,
       countryHeaderName,
       autoUpdateContainer: Boolean(incoming.autoUpdateContainer),
+      maxmindAccountId: geoipMaxMindCreds?.accountId || incomingAccountId || undefined,
+      hasMaxMindLicenseKey: Boolean(
+        geoipMaxMindCreds?.licenseKey || process.env.FERROPROXY_MAXMIND_LICENSE_KEY
+      ),
     };
+
+    geoIpService.loadFromDisk(state.geoIp);
 
     appendAudit(
       req.authUser!.email,
@@ -4060,6 +4129,8 @@ export class ErrorOverlay {}
 
   let autoRenewTimer: NodeJS.Timeout | null = null;
   let initialRenewTimer: NodeJS.Timeout | null = null;
+  let initialGeoIpTimer: NodeJS.Timeout | null = null;
+  let dailyGeoIpTimer: NodeJS.Timeout | null = null;
 
   const runAutoRenewalCheck = async () => {
     if (!isProxyEnabled) return;
@@ -4112,16 +4183,48 @@ export class ErrorOverlay {}
     }
   };
 
+  const runGeoIpAutoUpdate = async () => {
+    if (!state.geoIp.enabled || !state.geoIp.autoUpdateContainer) return;
+    if (state.geoIp.provider === 'custom_mmdb') return;
+    if (!geoIpService.needsPeriodicRefresh()) return;
+    if (
+      state.geoIp.provider === 'maxmind_geolite2' &&
+      !(geoipMaxMindCreds?.accountId && geoipMaxMindCreds?.licenseKey) &&
+      !(process.env.FERROPROXY_MAXMIND_ACCOUNT_ID && process.env.FERROPROXY_MAXMIND_LICENSE_KEY)
+    ) {
+      return;
+    }
+    try {
+      const status = await geoIpService.updateDatabases(state.geoIp, geoipMaxMindCreds);
+      appendAudit(
+        'GeoIP Auto-Update',
+        '127.0.0.1',
+        'GeoIP-Datenbank automatisch aktualisiert',
+        'GeoIP',
+        `${status.countryDbType || state.geoIp.provider} (Stand: ${status.countryDbBuildDate || 'aktuell'})`
+      );
+    } catch (err) {
+      console.warn('[FerroProxy] Automatisches GeoIP-Update fehlgeschlagen:', (err as Error).message);
+    }
+  };
+
   if (isProxyEnabled) {
     initialRenewTimer = setTimeout(() => void runAutoRenewalCheck(), 2 * 60 * 1000);
     initialRenewTimer.unref?.();
     autoRenewTimer = setInterval(() => void runAutoRenewalCheck(), 12 * 60 * 60 * 1000);
     autoRenewTimer.unref?.();
+
+    initialGeoIpTimer = setTimeout(() => void runGeoIpAutoUpdate(), 10 * 1000);
+    initialGeoIpTimer.unref?.();
+    dailyGeoIpTimer = setInterval(() => void runGeoIpAutoUpdate(), 24 * 60 * 60 * 1000);
+    dailyGeoIpTimer.unref?.();
   }
 
   const shutdown = async () => {
     if (initialRenewTimer) clearTimeout(initialRenewTimer);
     if (autoRenewTimer) clearInterval(autoRenewTimer);
+    if (initialGeoIpTimer) clearTimeout(initialGeoIpTimer);
+    if (dailyGeoIpTimer) clearInterval(dailyGeoIpTimer);
     await proxyEngine.stop();
     httpServer.close(() => process.exit(0));
   };
