@@ -17,6 +17,7 @@ RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY index.html tsconfig.json vite.config.ts server.ts ./
 COPY public ./public
+COPY server ./server
 COPY src ./src
 
 # React SPA bauen & server.ts in einzelnes ESM-Bundle ohne Dev-Abhängigkeiten kompilieren
@@ -41,12 +42,13 @@ RUN printf '{"name":"ferroproxy-runtime","private":true,"type":"module"}\n' > pa
 FROM alpine:3.24 AS runtime
 
 LABEL org.opencontainers.image.title="FerroProxy All-in-One" \
-      org.opencontainers.image.description="Leichtgewichtiger Reverse Proxy Manager (Web-UI, Admin-API, 2FA, .well-known & Rust-Export) auf Alpine 3.24" \
+      org.opencontainers.image.description="Leichtgewichtiger All-in-One Reverse Proxy (HTTP/HTTPS, TLS-SNI, WebSockets, TCP/UDP-Streams, Web-UI, 2FA, .well-known & Default-Seite) auf Alpine 3.24" \
       org.opencontainers.image.base.name="alpine:3.24" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apk add --no-cache \
       nodejs \
+      openssl \
       ca-certificates \
       tzdata \
       tini \
@@ -68,9 +70,12 @@ COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV NODE_ENV=production \
     PORT=3000 \
     TZ=Europe/Berlin \
-    FERROPROXY_DATA_DIR=/data
+    FERROPROXY_DATA_DIR=/data \
+    FERROPROXY_PROXY_ENABLED=true \
+    FERROPROXY_HTTP_PORT=80 \
+    FERROPROXY_HTTPS_PORT=443
 
-EXPOSE 3000
+EXPOSE 80 443 3000
 VOLUME ["/data"]
 
 USER 10001:10001

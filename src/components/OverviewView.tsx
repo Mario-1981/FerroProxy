@@ -1,30 +1,63 @@
-import React from 'react';
-import { ArrowRight, Code2, Download, Plus } from 'lucide-react';
-import { NavSection, ProxyState } from '../types/proxy';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, Plus, RefreshCw, Server } from 'lucide-react';
+import type { NavSection, ProxyRuntimeStatus, ProxyState } from '../types/proxy';
 
 interface OverviewViewProps {
   state: ProxyState;
+  proxyStatus: ProxyRuntimeStatus | null;
   onNavigate: (section: NavSection) => void;
-  onDownloadZip: () => void;
-  onUpdatePorts: (httpPort: number, httpsPort: number, adminPort: number) => void;
+  onUpdatePorts: (httpPort: number, httpsPort: number, adminPort: number) => Promise<void> | void;
+  onReloadProxy: () => Promise<void> | void;
 }
 
 function daysUntil(isoDate: string): number {
-  const now = new Date('2026-11-23T00:00:00Z');
+  const now = new Date();
   const target = new Date(`${isoDate}T00:00:00Z`);
   return Math.ceil((target.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   state,
+  proxyStatus,
   onNavigate,
-  onDownloadZip,
   onUpdatePorts,
+  onReloadProxy,
 }) => {
+  const [httpPortDraft, setHttpPortDraft] = useState(state.httpPort);
+  const [httpsPortDraft, setHttpsPortDraft] = useState(state.httpsPort);
+  const [savingPorts, setSavingPorts] = useState(false);
+  const [reloading, setReloading] = useState(false);
+
+  useEffect(() => {
+    setHttpPortDraft(state.httpPort);
+    setHttpsPortDraft(state.httpsPort);
+  }, [state.httpPort, state.httpsPort]);
+
   const activeHosts = state.proxyHosts.filter((h) => h.enabled).length;
   const activeRedirs = state.redirectionHosts.filter((r) => r.enabled).length;
   const activeStreams = state.streams.filter((s) => s.enabled).length;
   const expiringSoon = state.certificates.filter((c) => daysUntil(c.expiresAt) <= 30).length;
+
+  const portsDirty = httpPortDraft !== state.httpPort || httpsPortDraft !== state.httpsPort;
+
+  const handleApplyPorts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingPorts(true);
+    try {
+      await onUpdatePorts(httpPortDraft || 80, httpsPortDraft || 443, state.adminPort);
+    } finally {
+      setSavingPorts(false);
+    }
+  };
+
+  const handleReload = async () => {
+    setReloading(true);
+    try {
+      await onReloadProxy();
+    } finally {
+      setReloading(false);
+    }
+  };
 
   const kpis = [
     {
@@ -56,37 +89,40 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     },
   ];
 
+  const activeStreamListeners = proxyStatus?.streams.filter((s) => s.listening).length ?? 0;
+
   return (
     <div className="space-y-8">
-      {/* Intro & Rust Export Focal Strip */}
+      {/* Intro & Live Proxy Controls */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
         <div className="space-y-1.5 max-w-2xl">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Reverse Proxy Manager in Rust
+            FerroProxy Reverse Proxy Manager
           </h1>
           <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            Verwalten Sie Proxy-Hosts, Weiterleitungen, Layer-4-Streams, TLS-Zertifikate und
-            Zugriffslisten. Jede Änderung synchronisiert automatisch die generierte{' '}
-            <code className="text-xs font-mono text-slate-800 dark:text-slate-200">
-              ferroproxy.toml
-            </code>{' '}
-            und das vollständige Cargo-Projekt auf Basis von Tokio, Hyper, Axum und Rustls.
+            Verwalten Sie Proxy-Hosts, Weiterleitungen, TCP/UDP-Streams, TLS-Zertifikate,
+            Zugriffslisten, Custom <code className="text-xs font-mono">.well-known</code>-Einträge
+            und die Default-Seite. Alle Änderungen werden ohne Neustart direkt in der Live-Proxy-Engine
+            übernommen.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 shrink-0">
           <button
-            onClick={() => onNavigate('rust-code')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            type="button"
+            onClick={() => void handleReload()}
+            disabled={reloading}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
           >
-            <Code2 className="w-4 h-4" />
-            Rust-Quellcode ansehen
+            <RefreshCw className={`w-4 h-4 ${reloading ? 'animate-spin' : ''}`} />
+            Proxy neu laden
           </button>
           <button
-            onClick={onDownloadZip}
+            type="button"
+            onClick={() => onNavigate('hosts')}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <Download className="w-4 h-4" />
-            Cargo-Projekt (.zip)
+            <Plus className="w-4 h-4" />
+            Proxy-Host anlegen
           </button>
         </div>
       </section>
@@ -168,7 +204,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         {host.forwardScheme}://{host.forwardHost}:{host.forwardPort}
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">
-                        {cert ? (cert.provider === 'letsencrypt' ? 'Let’s Encrypt' : 'Eigenes TLS') : 'Nur HTTP'}
+                        {cert
+                          ? cert.provider === 'letsencrypt'
+                            ? 'Let’s Encrypt'
+                            : 'Eigenes TLS'
+                          : 'Nur HTTP'}
                         {host.forceSsl && cert ? ' · Force SSL' : ''}
                         {acl ? ` · ${acl.name}` : ''}
                       </td>
@@ -191,7 +231,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </section>
 
-        {/* SSL Renewal & Listener Ports Column */}
+        {/* SSL Renewal & Live Listener Ports Column */}
         <div className="space-y-6">
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -239,63 +279,129 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </ul>
           </section>
 
-          {/* Listener Port Configuration */}
+          {/* Live Proxy Listener Ports & Bindings */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Daemon-Ports
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Wird direkt in <code className="font-mono">[server]</code> der TOML-Datei übernommen
-              </p>
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Server className="w-4 h-4 text-orange-600 dark:text-orange-400" />
+                  Proxy-Listener
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Aktive HTTP/HTTPS-Ports des Containers
+                </p>
+              </div>
+              {proxyStatus && (
+                <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                  {activeStreamListeners} Streams
+                </span>
+              )}
             </div>
-            <div className="grid grid-cols-3 gap-3">
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  HTTP
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={state.httpPort}
-                  onChange={(e) =>
-                    onUpdatePorts(Number(e.target.value) || 80, state.httpsPort, state.adminPort)
-                  }
-                  className="w-full px-3 py-1.5 font-mono text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-                />
-              </label>
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  HTTPS
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={state.httpsPort}
-                  onChange={(e) =>
-                    onUpdatePorts(state.httpPort, Number(e.target.value) || 443, state.adminPort)
-                  }
-                  className="w-full px-3 py-1.5 font-mono text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-                />
-              </label>
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  Admin-API
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={state.adminPort}
-                  onChange={(e) =>
-                    onUpdatePorts(state.httpPort, state.httpsPort, Number(e.target.value) || 81)
-                  }
-                  className="w-full px-3 py-1.5 font-mono text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-                />
-              </label>
-            </div>
+
+            {proxyStatus && (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2 py-1.5 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    HTTP :{proxyStatus.http.port}
+                  </span>
+                  <span
+                    className={
+                      proxyStatus.http.listening
+                        ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                        : proxyStatus.enabled
+                          ? 'font-medium text-amber-700 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                    }
+                  >
+                    {proxyStatus.http.listening
+                      ? 'Aktiv'
+                      : proxyStatus.enabled
+                        ? 'Nicht gebunden'
+                        : 'Pausiert (Dev)'}
+                  </span>
+                </div>
+                {proxyStatus.http.error && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400 px-1">
+                    {proxyStatus.http.error}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-between gap-2 py-1.5 px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    HTTPS :{proxyStatus.https.port}
+                  </span>
+                  <span
+                    className={
+                      proxyStatus.https.listening
+                        ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                        : proxyStatus.enabled
+                          ? 'font-medium text-amber-700 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                    }
+                  >
+                    {proxyStatus.https.listening
+                      ? `Aktiv (${proxyStatus.loadedTlsDomains} SNI)`
+                      : proxyStatus.enabled
+                        ? 'Nicht gebunden'
+                        : 'Pausiert (Dev)'}
+                  </span>
+                </div>
+                {proxyStatus.https.error && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400 px-1">
+                    {proxyStatus.https.error}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>Konfiguration</span>
+                  <span className="font-mono">
+                    {proxyStatus.persistenceActive && proxyStatus.dataDir
+                      ? `${proxyStatus.dataDir}/config`
+                      : 'Temporär (RAM)'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleApplyPorts(e)} className="space-y-3 pt-1">
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    HTTP-Port
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={httpPortDraft}
+                    onChange={(e) => setHttpPortDraft(Number(e.target.value) || 80)}
+                    className="w-full px-3 py-1.5 font-mono text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    HTTPS-Port
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={httpsPortDraft}
+                    onChange={(e) => setHttpsPortDraft(Number(e.target.value) || 443)}
+                    className="w-full px-3 py-1.5 font-mono text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                  />
+                </label>
+              </div>
+              {portsDirty && (
+                <button
+                  type="submit"
+                  disabled={savingPorts}
+                  className="w-full py-2 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 rounded-lg transition-colors disabled:opacity-60"
+                >
+                  {savingPorts ? 'Ports werden gebunden…' : 'Ports speichern & neu binden'}
+                </button>
+              )}
+            </form>
           </section>
         </div>
       </div>

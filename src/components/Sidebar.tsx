@@ -2,7 +2,6 @@ import React from 'react';
 import {
   Activity,
   ArrowRightLeft,
-  Code2,
   FileCode2,
   Globe,
   LayoutDashboard,
@@ -119,15 +118,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ],
     },
     {
-      label: 'Werkzeuge & Rust',
-      items: [
-        { id: 'tester', label: 'Routing-Tester', icon: Activity },
-        {
-          id: 'rust-code',
-          label: 'Rust-Quellcode',
-          icon: Code2,
-        },
-      ],
+      label: 'Werkzeuge',
+      items: [{ id: 'tester', label: 'Routing-Tester', icon: Activity }],
     },
   ];
 

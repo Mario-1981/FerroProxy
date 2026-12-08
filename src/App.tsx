@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-import { Download, Menu, Moon, RotateCcw, Sun } from 'lucide-react';
+import { Menu, Moon, RotateCcw, Sun } from 'lucide-react';
 import { LoginView } from './components/LoginView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { OverviewView } from './components/OverviewView';
@@ -15,6 +15,7 @@ import type {
   GeoIpConfig,
   NavSection,
   ProxyHost,
+  ProxyRuntimeStatus,
   ProxyState,
   RedirectionHost,
   StreamRule,
@@ -61,9 +62,6 @@ const UsersAccessControlView = lazy(() =>
 const RoutingTesterView = lazy(() =>
   import('./components/RoutingTesterView').then((m) => ({ default: m.RoutingTesterView }))
 );
-const RustCodeExplorerView = lazy(() =>
-  import('./components/RustCodeExplorerView').then((m) => ({ default: m.RustCodeExplorerView }))
-);
 
 const THEME_KEY = 'ferroproxy_theme_v1';
 
@@ -80,7 +78,6 @@ const SECTION_LABELS: Record<NavSection, string> = {
   geoip: 'GeoIP-Blocker',
   users: 'Admin-Konten, 2FA & IP-Zugriff',
   tester: 'Routing-Tester',
-  'rust-code': 'Rust-Quellcode & Export',
 };
 
 export default function App() {
@@ -102,6 +99,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
 
   const [state, setState] = useState<ProxyState | null>(null);
+  const [proxyStatus, setProxyStatus] = useState<ProxyRuntimeStatus | null>(null);
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -141,6 +139,22 @@ export default function App() {
       setAuthLoading(false);
     }
   }, []);
+
+  const fetchProxyStatus = useCallback(async (tokenOverride?: string | null) => {
+    const activeToken = tokenOverride ?? authToken;
+    if (!activeToken) return;
+    try {
+      const res = await fetch('/api/v1/proxy/status', {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (res.ok) {
+        const status = (await res.json()) as ProxyRuntimeStatus;
+        setProxyStatus(status);
+      }
+    } catch {
+      // Ignored — handled via offline banner
+    }
+  }, [authToken]);
 
   useEffect(() => {
     void fetchAuthStatus();
@@ -186,6 +200,7 @@ export default function App() {
         const refreshed = json.users?.find((u) => u.id === currentUser.id);
         if (refreshed) setCurrentUser(refreshed);
       }
+      void fetchProxyStatus(authToken);
       return { ok: true, data: json };
     } catch {
       const errText = 'Server nicht erreichbar.';
@@ -208,6 +223,7 @@ export default function App() {
     setState(payload.state);
     setNeedsBootstrap(false);
     setActiveSection(payload.twoFaEmergencyDisabled ? 'users' : 'overview');
+    void fetchProxyStatus(payload.token);
     showToast(
       payload.twoFaEmergencyDisabled
         ? 'Angemeldet im 2FA-Notfallmodus (FERROPROXY_DISABLE_2FA aktiv)'
@@ -226,6 +242,7 @@ export default function App() {
     setCurrentUser(null);
     setTwoFaEmergencyDisabled(false);
     setState(null);
+    setProxyStatus(null);
     void fetchAuthStatus();
   };
 
@@ -524,28 +541,32 @@ export default function App() {
   };
 
   const handleUpdatePorts = async (httpPort: number, httpsPort: number, adminPort: number) => {
-    await apiRequest('/api/v1/ports', 'PUT', { httpPort, httpsPort, adminPort });
+    const res = await apiRequest('/api/v1/ports', 'PUT', { httpPort, httpsPort, adminPort });
+    if (res.ok) showToast(`Proxy-Ports aktualisiert (HTTP :${httpPort} / HTTPS :${httpsPort})`);
+  };
+
+  const handleReloadProxy = async () => {
+    if (!authToken) return;
+    try {
+      const res = await fetch('/api/v1/proxy/reload', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const status = (await res.json()) as ProxyRuntimeStatus;
+        setProxyStatus(status);
+        showToast('Live-Proxy-Konfiguration neu geladen');
+      } else {
+        showToast('Proxy-Reload fehlgeschlagen');
+      }
+    } catch {
+      showToast('Server nicht erreichbar.');
+    }
   };
 
   const handleResetDefaults = async () => {
     const res = await apiRequest('/api/v1/reset', 'POST');
     if (res.ok) showToast('Beispielrouten wiederhergestellt');
-  };
-
-  const handleDownloadZip = async () => {
-    const [{ buildRustProjectFiles }, { buildZipBlob, triggerFileDownload }] = await Promise.all([
-      import('./rust/rustSources'),
-      import('./utils/zipBuilder'),
-    ]);
-    const files = buildRustProjectFiles(state);
-    const blob = buildZipBlob(
-      files.map((f) => ({
-        path: `ferroproxy/${f.path}`,
-        content: f.content,
-      }))
-    );
-    triggerFileDownload(blob, 'ferroproxy-rust.zip');
-    showToast('Rust Cargo-Projekt (ferroproxy-rust.zip) heruntergeladen');
   };
 
   return (
@@ -605,13 +626,6 @@ export default function App() {
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
-            <button
-              onClick={() => void handleDownloadZip()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Rust-Projekt (.zip)
-            </button>
           </div>
         </header>
 
@@ -626,9 +640,10 @@ export default function App() {
             {activeSection === 'overview' && (
               <OverviewView
                 state={state}
+                proxyStatus={proxyStatus}
                 onNavigate={setActiveSection}
-                onDownloadZip={() => void handleDownloadZip()}
-                onUpdatePorts={(h, hs, a) => void handleUpdatePorts(h, hs, a)}
+                onUpdatePorts={handleUpdatePorts}
+                onReloadProxy={handleReloadProxy}
               />
             )}
             {activeSection === 'hosts' && (
@@ -744,12 +759,6 @@ export default function App() {
               />
             )}
             {activeSection === 'tester' && <RoutingTesterView state={state} />}
-            {activeSection === 'rust-code' && (
-              <RustCodeExplorerView
-                state={state}
-                onDownloadZip={() => void handleDownloadZip()}
-              />
-            )}
           </Suspense>
         </main>
       </div>

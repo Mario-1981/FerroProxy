@@ -5,7 +5,7 @@
 [![Multi-Arch: amd64 | arm64](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-2563EB)](#docker-compose-all-in-one)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16A34A)](LICENSE)
 
-**FerroProxy** ist ein sicherheitsorientierter, ressourcenschonender Reverse Proxy Manager mit deutschsprachiger Web-Oberfläche, gehärteter Admin-API, Zertifikatsverteilung für externe Systeme sowie direktem Export als **TOML-Konfiguration** und **natives Rust-Projekt** (Tokio, Hyper, Rustls, Axum).
+**FerroProxy** ist ein sicherheitsorientierter, ressourcenschonender All-in-One Reverse Proxy Manager mit deutschsprachiger Web-Oberfläche (inkl. PWA für iPhone, iPad & Android), Live-HTTP/HTTPS-Proxy mit dynamischem TLS/SNI, WebSockets, Layer-4 TCP/UDP-Streams, Zertifikatsverteilungs-API und persistenter Konfiguration unter `/data`.
 
 ---
 
@@ -43,11 +43,8 @@
 ### Sicherheit & Zugriffskontrolle
 - **Admin-Authentifizierung:** Ersteinrichtung über die Web-UI oder per Umgebungsvariablen, Passwort-Hashing, signierte JWT-Sessions, globale & benutzerspezifische **Admin-IP-Allowlists** sowie Brute-Force-Rate-Limiting.
 - **Zwei-Faktor-Authentifizierung (2FA):** TOTP (Authenticator-App mit QR-Code) und WebAuthn / Passkeys / FIDO2-Sicherheitsschlüssel.
-- **Schutzmodule:** Zugriffslisten (HTTP Basic Auth + IPv4/IPv6-CIDR), GeoIP-Länderfilter (MMDB/mmap), CrowdSec LAPI-Bouncer, Proof-of-Work (PoW) Bot-Schutz und lückenloses Audit-Log.
-
-### Export & Natives Rust-Backend
-- **TOML- & Compose-Export:** Generiert eine vollständige `ferroproxy.toml` und Produktions-Deployment-Dateien direkt aus der Web-UI.
-- **Rust Cargo-Projekt-Export:** Exportiert den kompletten, kompilierbaren Rust-Quellcode (`tokio`, `hyper`, `rustls`, `axum`, `argon2`, `dashmap`) für den ultraleichten Betrieb ohne Node.js-Laufzeit.
+- **Schutzmodule:** Zugriffslisten (HTTP Basic Auth + IPv4/IPv6-CIDR), GeoIP-Länderfilter, CrowdSec-Regeln, Exploit-Filter und lückenloses Audit-Log.
+- **Persistenz & Zero-Downtime-Reload:** Alle Routen, Zertifikate, Benutzer und 2FA-Daten werden atomar unter `/data/config` gespeichert; jede Änderung in der Web-UI wird ohne Container-Neustart sofort aktiv.
 
 ---
 
@@ -64,6 +61,8 @@ docker run -d \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges:true \
   --tmpfs /tmp:size=16m \
+  -p 80:80 \
+  -p 443:443 \
   -p 3000:3000 \
   -v "$(pwd)/data:/data" \
   -e TZ=Europe/Berlin \
@@ -71,7 +70,7 @@ docker run -d \
   ghcr.io/mario-1981/ferroproxy:latest
 ```
 
-Anschließend ist die Web-Oberfläche unter `http://<server-ip>:3000` erreichbar. Beim ersten Aufruf führt ein Assistent durch die Einrichtung des ersten Admin-Kontos.
+Anschließend ist die Web-Oberfläche unter `http://<server-ip>:3000` erreichbar, während der Live-Reverse-Proxy direkt auf Port `80` (HTTP) und `443` (HTTPS/TLS-SNI) lauscht. Beim ersten Aufruf führt ein Assistent durch die Einrichtung des ersten Admin-Kontos.
 
 ---
 
@@ -86,12 +85,14 @@ mkdir -p ferroproxy/data && cd ferroproxy
 
 cat <<EOF > .env
 PORT=3000
+FERROPROXY_HTTP_PORT=80
+FERROPROXY_HTTPS_PORT=443
 TZ=Europe/Berlin
 FERROPROXY_JWT_SECRET=$(openssl rand -hex 32)
 EOF
 ```
 
-> **Tipp:** Über `PORT=81` (oder ein entsprechendes Port-Mapping wie `81:3000`) lässt sich die Web-Oberfläche auch auf Port `81` oder einem anderen Wunschport betreiben.
+> **Tipp:** Falls auf demselben Server bereits ein anderer Proxy Port `80`/`443` belegt, setze zum Testen einfach `FERROPROXY_HTTP_PORT=8080` und `FERROPROXY_HTTPS_PORT=8443` — die Ports lassen sich auch jederzeit live in der Web-UI unter **Übersicht → Proxy-Listener** umstellen.
 
 ### 2. `docker-compose.yml` anlegen
 
@@ -110,6 +111,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
+      - "${FERROPROXY_HTTP_PORT:-80}:${FERROPROXY_HTTP_PORT:-80}"
+      - "${FERROPROXY_HTTPS_PORT:-443}:${FERROPROXY_HTTPS_PORT:-443}"
       - "${PORT:-3000}:${PORT:-3000}"
     volumes:
       - ./data:/data
@@ -119,6 +122,9 @@ services:
       - NODE_ENV=production
       - PORT=${PORT:-3000}
       - TZ=${TZ:-Europe/Berlin}
+      - FERROPROXY_PROXY_ENABLED=true
+      - FERROPROXY_HTTP_PORT=${FERROPROXY_HTTP_PORT:-80}
+      - FERROPROXY_HTTPS_PORT=${FERROPROXY_HTTPS_PORT:-443}
       - FERROPROXY_JWT_SECRET=${FERROPROXY_JWT_SECRET:?Bitte FERROPROXY_JWT_SECRET setzen}
       # Optional: Admin-Konto fest vorgeben (leer = Erst-Setup über Web-UI)
       - FERROPROXY_ADMIN_EMAIL=${FERROPROXY_ADMIN_EMAIL:-}
@@ -152,8 +158,8 @@ docker compose up -d --build
 
 | Pfad im Container | Zweck |
 |---|---|
-| `/data/config` | Exportierte `ferroproxy.toml` und Konfigurationsdateien |
-| `/data/certs` | TLS-Zertifikate & synchronisierte Zertifikats-Bundles |
+| `/data/config` | Persistente Proxy-Konfiguration (`state.json`) & gehashte Admin-/2FA-Daten (`auth.json`) |
+| `/data/certs` | TLS-Zertifikate & synchronisierte Zertifikats-Bundles (`.pem`) |
 | `/data/geoip` | GeoIP-Datenbanken (z. B. `GeoLite2-Country.mmdb`) |
 | `/data/well-known` | Statische Dateien für `/.well-known/*` |
 
@@ -164,6 +170,9 @@ docker compose up -d --build
 | Variable | Pflicht | Standard | Beschreibung |
 |---|---|---|---|
 | `PORT` | Nein | `3000` | HTTP-Port der Web-Oberfläche und Admin-API |
+| `FERROPROXY_PROXY_ENABLED` | Nein | `true` | Aktiviert den integrierten Live-Reverse-Proxy (HTTP, HTTPS, WebSockets, Streams) |
+| `FERROPROXY_HTTP_PORT` | Nein | `80` | Initialer HTTP-Listener-Port des Reverse Proxys |
+| `FERROPROXY_HTTPS_PORT` | Nein | `443` | Initialer HTTPS/TLS-SNI-Listener-Port des Reverse Proxys |
 | `TZ` | Nein | `Europe/Berlin` | Zeitzone für Zeitstempel und Audit-Logs |
 | `FERROPROXY_DATA_DIR` | Nein | `/data` | Basisverzeichnis für persistente Daten im Container |
 | `FERROPROXY_JWT_SECRET` | **Ja (Prod)** | *(zufällig)* | Geheimer Schlüssel zum Signieren von Admin-Sessions (mind. 32 Byte empfohlen, z. B. `openssl rand -hex 32`) |
@@ -238,12 +247,14 @@ Falls der Zugang zum 2FA-Gerät (TOTP-App oder Passkey) verloren geht, kann 2FA 
 
 ## Ressourcenbedarf
 
-| Variante | RAM (typisch) | RAM (Empfehlung) | Image-/Binary-Größe | CPU (Leerlauf) |
-|---|---|---|---|---|
-| **All-in-One Docker-Container** (Alpine 3.24 + Node.js) | ca. 45–80 MB | 128–192 MB (`mem_limit: 192m`) | ca. 75–95 MB | < 1 % |
-| **Exportiertes Rust-Binary** (nativer Proxy) | ca. 8–25 MB | 64–128 MB | ca. 10–20 MB | < 0,5 % |
+| Kennzahl | Typischer Wert |
+|---|---|
+| **RAM (Leerlauf / Normalbetrieb)** | ca. 50–90 MB |
+| **RAM-Limit (Empfehlung)** | 192 MB (`mem_limit: 192m`) |
+| **Image-Größe (Alpine 3.24)** | ca. 80–100 MB |
+| **CPU (Leerlauf)** | < 1 % |
 
-Beide Varianten laufen problemlos auf kleinen VPS-Instanzen, LXC-Containern oder einem Raspberry Pi (`arm64`).
+FerroProxy läuft problemlos auf kleinen VPS-Instanzen, LXC-Containern oder einem Raspberry Pi (`arm64`).
 
 ---
 

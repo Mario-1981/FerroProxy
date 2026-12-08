@@ -354,6 +354,33 @@ export interface ProxyState {
   auditLog: AuditEntry[];
 }
 
+export interface ProxyListenerStatus {
+  port: number;
+  listening: boolean;
+  error: string | null;
+}
+
+export interface StreamListenerStatus {
+  id: string;
+  incomingPort: number;
+  protocol: 'tcp' | 'udp';
+  target: string;
+  listening: boolean;
+  error: string | null;
+}
+
+export interface ProxyRuntimeStatus {
+  enabled: boolean;
+  http: ProxyListenerStatus;
+  https: ProxyListenerStatus;
+  streams: StreamListenerStatus[];
+  loadedTlsDomains: number;
+  hasFallbackCert: boolean;
+  persistenceActive: boolean;
+  dataDir: string | null;
+  totalProxiedRequests: number;
+}
+
 export type NavSection =
   | 'overview'
   | 'hosts'
@@ -366,5 +393,4 @@ export type NavSection =
   | 'crowdsec'
   | 'geoip'
   | 'users'
-  | 'tester'
-  | 'rust-code';
+  | 'tester';

@@ -6,6 +6,8 @@ import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import QRCode from 'qrcode';
+import { PersistenceManager } from './server/persistence.ts';
+import { LiveProxyEngine } from './server/proxyEngine.ts';
 import { INITIAL_PROXY_STATE } from './src/data/initialState.ts';
 import type {
   AccessList,
@@ -96,6 +98,70 @@ const AUTH_MAX_ATTEMPTS = 15;
 const CERT_EXPORT_WINDOW_MS = 60 * 1000;
 const CERT_EXPORT_MAX_REQUESTS = 90;
 let adminClaimed = false;
+
+const persistence = new PersistenceManager();
+const isProxyEnabled =
+  process.env.FERROPROXY_PROXY_ENABLED === 'true' ||
+  (process.env.NODE_ENV === 'production' && process.env.FERROPROXY_PROXY_ENABLED !== 'false');
+
+function hydrateFromPersistence(): void {
+  const loadedState = persistence.loadState();
+  if (loadedState) {
+    state = {
+      ...cloneInitialState(),
+      ...loadedState,
+    };
+  } else {
+    const envHttp = Number(process.env.FERROPROXY_HTTP_PORT || '');
+    const envHttps = Number(process.env.FERROPROXY_HTTPS_PORT || '');
+    if (Number.isInteger(envHttp) && envHttp >= 1 && envHttp <= 65535) {
+      state.httpPort = envHttp;
+    }
+    if (Number.isInteger(envHttps) && envHttps >= 1 && envHttps <= 65535) {
+      state.httpsPort = envHttps;
+    }
+  }
+
+  const loadedAuth = persistence.loadAuth();
+  if (loadedAuth) {
+    adminClaimed = Boolean(loadedAuth.adminClaimed);
+    for (const [k, v] of loadedAuth.passwords || []) passwordStore.set(k, v);
+    for (const [k, v] of loadedAuth.totp || []) totpStore.set(k, v);
+    for (const [k, v] of loadedAuth.webauthn || []) {
+      webauthnStore.set(k, v as StoredWebAuthnKey[]);
+    }
+    for (const [k, v] of loadedAuth.certPems || []) certPemStore.set(k, v);
+    for (const [k, v] of loadedAuth.certSyncTokens || []) certSyncTokenStore.set(k, v);
+  }
+}
+
+hydrateFromPersistence();
+
+const proxyEngine = new LiveProxyEngine(state, certPemStore, {
+  enabled: isProxyEnabled,
+  dataDir: persistence.dataDir,
+});
+
+function persistAll(): void {
+  if (!persistence.isActive()) return;
+  persistence.saveState(state);
+  persistence.saveAuth({
+    adminClaimed,
+    passwords: [...passwordStore.entries()],
+    totp: [...totpStore.entries()],
+    webauthn: [...webauthnStore.entries()],
+    certPems: [...certPemStore.entries()],
+    certSyncTokens: [...certSyncTokenStore.entries()],
+  });
+  for (const [certId, pem] of certPemStore.entries()) {
+    persistence.writeCertFiles(certId, pem.fullchainPem, pem.privkeyPem);
+  }
+}
+
+function persistAndSyncProxy(): void {
+  persistAll();
+  void proxyEngine.syncFromState(state, certPemStore);
+}
 
 function pruneRevokedTokens(nowSec: number): void {
   if (revokedTokens.size < 64) return;
@@ -1171,6 +1237,7 @@ function appendAudit(
     },
     ...state.auditLog.slice(0, 49),
   ];
+  persistAndSyncProxy();
 }
 
 function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -2011,7 +2078,17 @@ function buildApp(): express.Express {
     res.json(state);
   });
 
-  app.put('/api/v1/ports', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+  app.get('/api/v1/proxy/status', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
+    res.json(proxyEngine.getStatus(persistence.isActive()));
+  });
+
+  app.post('/api/v1/proxy/reload', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    persistAll();
+    await proxyEngine.syncFromState(state, certPemStore);
+    res.json(proxyEngine.getStatus(persistence.isActive()));
+  });
+
+  app.put('/api/v1/ports', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
     const { httpPort, httpsPort, adminPort } = req.body as {
       httpPort?: number;
       httpsPort?: number;
@@ -2030,6 +2107,7 @@ function buildApp(): express.Express {
       'System',
       `:${state.httpPort} / :${state.httpsPort} / :${state.adminPort}`
     );
+    await proxyEngine.syncFromState(state, certPemStore);
     res.json(state);
   });
 
@@ -2223,11 +2301,13 @@ function buildApp(): express.Express {
   app.post('/api/v1/redirections/:id/toggle', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const target = state.redirectionHosts.find((r) => r.id === req.params.id);
     if (target) target.enabled = !target.enabled;
+    persistAndSyncProxy();
     res.json(state);
   });
 
   app.delete('/api/v1/redirections/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     state.redirectionHosts = state.redirectionHosts.filter((r) => r.id !== req.params.id);
+    persistAndSyncProxy();
     res.json(state);
   });
 
@@ -2269,11 +2349,13 @@ function buildApp(): express.Express {
   app.post('/api/v1/streams/:id/toggle', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const target = state.streams.find((s) => s.id === req.params.id);
     if (target) target.enabled = !target.enabled;
+    persistAndSyncProxy();
     res.json(state);
   });
 
   app.delete('/api/v1/streams/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     state.streams = state.streams.filter((s) => s.id !== req.params.id);
+    persistAndSyncProxy();
     res.json(state);
   });
 
@@ -3838,8 +3920,13 @@ export class ErrorOverlay {}
     });
   }
 
+  await proxyEngine.syncFromState(state, certPemStore);
+
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`FerroProxy Server läuft auf http://0.0.0.0:${PORT}`);
+    console.log(`FerroProxy Admin-UI & API läuft auf http://0.0.0.0:${PORT}`);
+    if (persistence.isActive()) {
+      console.log(`[FerroProxy] Persistente Speicherung aktiv: ${persistence.dataDir}/config`);
+    }
     if (is2faEmergencyBypassActive()) {
       const scoped = (process.env.FERROPROXY_DISABLE_2FA_EMAIL || '').trim();
       console.warn(
@@ -3847,6 +3934,13 @@ export class ErrorOverlay {}
       );
     }
   });
+
+  const shutdown = async () => {
+    await proxyEngine.stop();
+    httpServer.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => void shutdown());
 }
 
 startServer().catch((err) => {

@@ -15,6 +15,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
+      - "${FERROPROXY_HTTP_PORT:-80}:${FERROPROXY_HTTP_PORT:-80}"
+      - "${FERROPROXY_HTTPS_PORT:-443}:${FERROPROXY_HTTPS_PORT:-443}"
       - "${PORT:-3000}:${PORT:-3000}"
     volumes:
       - ./data:/data
@@ -24,6 +26,9 @@ services:
       - NODE_ENV=production
       - PORT=${PORT:-3000}
       - TZ=${TZ:-Europe/Berlin}
+      - FERROPROXY_PROXY_ENABLED=${FERROPROXY_PROXY_ENABLED:-true}
+      - FERROPROXY_HTTP_PORT=${FERROPROXY_HTTP_PORT:-80}
+      - FERROPROXY_HTTPS_PORT=${FERROPROXY_HTTPS_PORT:-443}
       - FERROPROXY_JWT_SECRET=${FERROPROXY_JWT_SECRET:?Bitte FERROPROXY_JWT_SECRET setzen (z. B. openssl rand -hex 32)}
       # Optional: Admin-Zugangsdaten fest vorgeben (leer = Erst-Setup über Web-UI)
       - FERROPROXY_ADMIN_EMAIL=${FERROPROXY_ADMIN_EMAIL:-}

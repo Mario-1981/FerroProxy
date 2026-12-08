@@ -1,0 +1,1291 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import tls from 'node:tls';
+import type {
+  AccessList,
+  ProxyHost,
+  ProxyListenerStatus,
+  ProxyRuntimeStatus,
+  ProxyState,
+  RedirectionHost,
+  StreamListenerStatus,
+  StreamRule,
+  WellKnownEntry,
+} from '../src/types/proxy.ts';
+
+export interface CertPemRecord {
+  fullchainPem: string;
+  privkeyPem: string;
+  etag: string;
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const EXPLOIT_PATTERNS = [
+  /\.\.[/\\]/,
+  /\/etc\/passwd/i,
+  /\/proc\/self/i,
+  /<script[\s>]/i,
+  /union\s+(?:all\s+)?select/i,
+  /\/\.(?:env|git)(?:\/|$)/i,
+  /\0/,
+];
+
+function normalizeIp(raw: string | undefined): string {
+  const s = (raw || '127.0.0.1').trim();
+  if (s.startsWith('::ffff:')) return s.slice(7);
+  return s;
+}
+
+function parseIpv4(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    out = ((out << 8) | n) >>> 0;
+  }
+  return out;
+}
+
+function expandIpv6(ip: string): bigint | null {
+  const clean = ip.toLowerCase().split('%')[0];
+  if (!clean.includes(':')) return null;
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  let result = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    result = (result << 16n) | BigInt(parseInt(g, 16));
+  }
+  return result;
+}
+
+function ipMatchesCidr(ip: string, cidrRaw: string): boolean {
+  const trimmed = cidrRaw.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'all' || trimmed === '*' || trimmed === '0.0.0.0/0' || trimmed === '::/0') {
+    return true;
+  }
+  const [netPart, prefixStr] = trimmed.split('/');
+  const v4Ip = parseIpv4(ip);
+  const v4Net = parseIpv4(netPart);
+  if (v4Ip !== null && v4Net !== null) {
+    const prefix = prefixStr === undefined ? 32 : Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+    if (prefix === 0) return true;
+    const mask = (0xffffffff << (32 - prefix)) >>> 0;
+    return (v4Ip & mask) === (v4Net & mask);
+  }
+  const v6Ip = expandIpv6(ip);
+  const v6Net = expandIpv6(netPart);
+  if (v6Ip !== null && v6Net !== null) {
+    const prefix = prefixStr === undefined ? 128 : Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return false;
+    if (prefix === 0) return true;
+    const shift = BigInt(128 - prefix);
+    return (v6Ip >> shift) === (v6Net >> shift);
+  }
+  return ip.toLowerCase() === netPart.toLowerCase();
+}
+
+function matchDomain(patternRaw: string, hostRaw: string): boolean {
+  const pattern = patternRaw.trim().toLowerCase();
+  const host = hostRaw.trim().toLowerCase();
+  if (!pattern || !host) return false;
+  if (pattern === host) return true;
+  if (pattern.startsWith('*.')) {
+    const suffix = pattern.slice(1); // ".example.de"
+    return host.endsWith(suffix) && host.length > suffix.length;
+  }
+  return false;
+}
+
+function extractApexZone(domainRaw: string): string | null {
+  let d = domainRaw.trim().toLowerCase().replace(/\.$/, '');
+  if (d.startsWith('*.')) d = d.slice(2);
+  if (!d || d === 'localhost' || net.isIP(d)) return null;
+  const labels = d.split('.').filter(Boolean);
+  if (labels.length < 2) return null;
+  return labels.slice(-2).join('.');
+}
+
+function hostInKnownZones(state: ProxyState, host: string): boolean {
+  const hostLower = host.trim().toLowerCase().replace(/\.$/, '');
+  if (!hostLower) return false;
+  const zones = new Set<string>();
+  const add = (d: string) => {
+    const z = extractApexZone(d);
+    if (z) zones.add(z);
+  };
+  for (const h of state.proxyHosts) {
+    for (const d of h.domainNames) add(d);
+  }
+  for (const r of state.redirectionHosts) {
+    for (const d of r.domainNames) add(d);
+  }
+  for (const c of state.certificates) {
+    for (const d of c.domainNames) add(d);
+  }
+  for (const zone of zones) {
+    if (hostLower === zone || hostLower.endsWith(`.${zone}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isValidHeaderName(name: string): boolean {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(name);
+}
+
+function isValidHeaderValue(value: string): boolean {
+  return !/[\r\n\0]/.test(value) && value.length <= 4096;
+}
+
+function sanitizePreservePath(rawUrl: string): string {
+  const clean = rawUrl.replace(/[\r\n\0]/g, '');
+  const stripped = clean.replace(/^\/+/, '');
+  return stripped ? `/${stripped}` : '';
+}
+
+function extractHostHeader(req: http.IncomingMessage): string {
+  const raw = (req.headers.host || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    return end !== -1 ? raw.slice(0, end + 1) : raw;
+  }
+  return raw.split(':')[0] || '';
+}
+
+function timingSafeTextEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function checkAccessList(
+  acl: AccessList,
+  clientIp: string,
+  authHeader: string | undefined
+): { allowed: boolean; requireBasicAuth: boolean } {
+  // 1. Evaluate IP rules (acl.clients)
+  let ipAllowed = true;
+  if (acl.clients.length > 0) {
+    let matched: 'allow' | 'deny' | null = null;
+    for (const rule of acl.clients) {
+      if (ipMatchesCidr(clientIp, rule.address)) {
+        matched = rule.directive;
+        if (matched === 'deny') break;
+      }
+    }
+    const hasAllowRules = acl.clients.some((r) => r.directive === 'allow');
+    if (matched === 'deny') {
+      ipAllowed = false;
+    } else if (matched === 'allow') {
+      ipAllowed = true;
+    } else {
+      ipAllowed = !hasAllowRules;
+    }
+  }
+
+  // 2. Evaluate Basic Auth credentials (acl.authUsers)
+  const enabledAuthUsers = acl.authMode === 'basic' ? acl.authUsers.filter((u) => u.enabled) : [];
+  const hasBasicUsers = enabledAuthUsers.length > 0;
+  let basicValid = !hasBasicUsers;
+  if (hasBasicUsers && authHeader && authHeader.toLowerCase().startsWith('basic ')) {
+    try {
+      const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+      const sep = decoded.indexOf(':');
+      if (sep !== -1) {
+        const user = decoded.slice(0, sep);
+        const pass = decoded.slice(sep + 1);
+        basicValid = enabledAuthUsers.some((u) => {
+          if (!timingSafeTextEqual(u.username, user)) return false;
+          if (u.allowedIps.length > 0 && !u.allowedIps.some((cidr) => ipMatchesCidr(clientIp, cidr))) {
+            return false;
+          }
+          const secret = u.password || u.passwordHash;
+          return secret ? timingSafeTextEqual(secret, pass) : false;
+        });
+      }
+    } catch {
+      basicValid = false;
+    }
+  }
+
+  if (acl.satisfyAny) {
+    if ((acl.clients.length > 0 && ipAllowed) || (hasBasicUsers && basicValid)) {
+      return { allowed: true, requireBasicAuth: false };
+    }
+    return { allowed: false, requireBasicAuth: hasBasicUsers };
+  }
+
+  if (!ipAllowed) {
+    return { allowed: false, requireBasicAuth: false };
+  }
+  if (hasBasicUsers && !basicValid) {
+    return { allowed: false, requireBasicAuth: true };
+  }
+  return { allowed: true, requireBasicAuth: false };
+}
+
+function matchWellKnown(
+  entries: WellKnownEntry[],
+  host: string,
+  pathname: string,
+  bypassOnly: boolean
+): WellKnownEntry | null {
+  if (!pathname.startsWith('/.well-known/')) return null;
+  const subpath = pathname.slice('/.well-known/'.length);
+  if (!subpath) return null;
+
+  const matching = entries.filter(
+    (e) =>
+      e.enabled &&
+      e.path === subpath &&
+      (!bypassOnly || e.bypassSecurity)
+  );
+  if (matching.length === 0) return null;
+
+  // Prefer domain-specific match over global (empty domains array)
+  const domainSpecific = matching.find(
+    (e) => e.domains.length > 0 && e.domains.some((d) => matchDomain(d, host))
+  );
+  if (domainSpecific) return domainSpecific;
+  return matching.find((e) => e.domains.length === 0) || null;
+}
+
+function findProxyHost(hosts: ProxyHost[], host: string): ProxyHost | null {
+  const enabled = hosts.filter((h) => h.enabled);
+  const exact = enabled.find((h) =>
+    h.domainNames.some((d) => d.trim().toLowerCase() === host)
+  );
+  if (exact) return exact;
+  return enabled.find((h) => h.domainNames.some((d) => matchDomain(d, host))) || null;
+}
+
+function findRedirectionHost(
+  redirs: RedirectionHost[],
+  host: string
+): RedirectionHost | null {
+  const enabled = redirs.filter((r) => r.enabled);
+  const exact = enabled.find((r) =>
+    r.domainNames.some((d) => d.trim().toLowerCase() === host)
+  );
+  if (exact) return exact;
+  return enabled.find((r) => r.domainNames.some((d) => matchDomain(d, host))) || null;
+}
+
+function formatBindError(port: number, err: NodeJS.ErrnoException): string {
+  if (err.code === 'EADDRINUSE') {
+    return `Port ${port} ist bereits durch einen anderen Dienst belegt (z. B. Nginx Proxy Manager).`;
+  }
+  if (err.code === 'EACCES') {
+    return `Keine Berechtigung für Port ${port} (NET_BIND_SERVICE erforderlich oder Port > 1024 wählen).`;
+  }
+  return `Bind-Fehler auf Port ${port}: ${err.message}`;
+}
+
+function safeReadPemIfAllowed(filePath: string, allowedDirs: string[]): string | null {
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('..')) return null;
+  const resolved = path.resolve(trimmed);
+  const permitted = allowedDirs.some(
+    (dir) => resolved === dir || resolved.startsWith(dir + path.sep)
+  );
+  if (!permitted) return null;
+  try {
+    if (!fs.existsSync(resolved)) return null;
+    return fs.readFileSync(resolved, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+interface ManagedStream {
+  key: string;
+  status: StreamListenerStatus;
+  close: () => Promise<void>;
+}
+
+export class LiveProxyEngine {
+  private readonly enabled: boolean;
+  private readonly dataDir: string | null;
+  private state: ProxyState;
+  private certPems: Map<string, CertPemRecord>;
+
+  private httpServer: http.Server | null = null;
+  private httpsServer: https.Server | null = null;
+  private httpStatus: ProxyListenerStatus = { port: 80, listening: false, error: null };
+  private httpsStatus: ProxyListenerStatus = { port: 443, listening: false, error: null };
+  private activeHttpPort: number | null = null;
+  private activeHttpsPort: number | null = null;
+
+  private fallbackCert: { cert: string; key: string } | null = null;
+  private fallbackContext: tls.SecureContext | null = null;
+  private sniContexts = new Map<string, tls.SecureContext>();
+
+  private managedStreams = new Map<string, ManagedStream>();
+  private totalProxiedRequests = 0;
+  private syncQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    initialState: ProxyState,
+    certPems: Map<string, CertPemRecord>,
+    options: { enabled: boolean; dataDir: string | null }
+  ) {
+    this.state = initialState;
+    this.certPems = certPems;
+    this.enabled = options.enabled;
+    this.dataDir = options.dataDir;
+    this.httpStatus.port = initialState.httpPort;
+    this.httpsStatus.port = initialState.httpsPort;
+  }
+
+  private ensureFallbackCertificate(): { cert: string; key: string } | null {
+    if (this.fallbackCert) return this.fallbackCert;
+    const tmpDir = os.tmpdir();
+    const certPath = path.join(tmpDir, 'ferroproxy-fallback.crt');
+    const keyPath = path.join(tmpDir, 'ferroproxy-fallback.key');
+
+    try {
+      if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+        execFileSync(
+          'openssl',
+          [
+            'req',
+            '-x509',
+            '-newkey',
+            'rsa:2048',
+            '-nodes',
+            '-keyout',
+            keyPath,
+            '-out',
+            certPath,
+            '-days',
+            '3650',
+            '-subj',
+            '/CN=ferroproxy.local',
+          ],
+          { stdio: 'ignore', timeout: 10000 }
+        );
+      }
+      const cert = fs.readFileSync(certPath, 'utf8');
+      const key = fs.readFileSync(keyPath, 'utf8');
+      this.fallbackCert = { cert, key };
+      this.fallbackContext = tls.createSecureContext({ cert, key });
+      return this.fallbackCert;
+    } catch (err) {
+      console.warn(
+        '[FerroProxy] Konnte Fallback-TLS-Zertifikat nicht via openssl erzeugen:',
+        (err as Error).message
+      );
+      return null;
+    }
+  }
+
+  public rebuildTlsContexts(): void {
+    const nextMap = new Map<string, tls.SecureContext>();
+    const allowedDirs = ['/data/certs', '/etc/letsencrypt'];
+    if (this.dataDir) {
+      allowedDirs.push(path.resolve(this.dataDir, 'certs'));
+    }
+
+    for (const cert of this.state.certificates) {
+      let fullchainPem: string | null = null;
+      let privkeyPem: string | null = null;
+
+      const mem = this.certPems.get(cert.id);
+      if (mem && mem.fullchainPem && mem.privkeyPem) {
+        fullchainPem = mem.fullchainPem;
+        privkeyPem = mem.privkeyPem;
+      } else {
+        fullchainPem = safeReadPemIfAllowed(cert.certPath, allowedDirs);
+        privkeyPem = safeReadPemIfAllowed(cert.keyPath, allowedDirs);
+      }
+
+      if (!fullchainPem || !privkeyPem) continue;
+      if (
+        !fullchainPem.includes('-----BEGIN CERTIFICATE-----') ||
+        !privkeyPem.includes('-----BEGIN')
+      ) {
+        continue;
+      }
+
+      try {
+        const ctx = tls.createSecureContext({ cert: fullchainPem, key: privkeyPem });
+        for (const domain of cert.domainNames) {
+          const clean = domain.trim().toLowerCase();
+          if (clean) nextMap.set(clean, ctx);
+        }
+      } catch {
+        // Skip invalid/placeholder PEMs cleanly (SNI falls back safely)
+      }
+    }
+
+    this.sniContexts = nextMap;
+  }
+
+  private resolveSniContext(servername: string): tls.SecureContext | null {
+    const host = (servername || '').trim().toLowerCase();
+    if (host) {
+      const exact = this.sniContexts.get(host);
+      if (exact) return exact;
+      const dot = host.indexOf('.');
+      if (dot > 0) {
+        const wildcard = `*${host.slice(dot)}`;
+        const wc = this.sniContexts.get(wildcard);
+        if (wc) return wc;
+      }
+    }
+    return this.fallbackContext;
+  }
+
+  public syncFromState(
+    nextState: ProxyState,
+    certPems: Map<string, CertPemRecord>
+  ): Promise<void> {
+    this.state = nextState;
+    this.certPems = certPems;
+    this.syncQueue = this.syncQueue
+      .then(() => this.applyConfiguration())
+      .catch((err) => {
+        console.warn('[FerroProxy] Fehler beim Proxy-Sync:', (err as Error).message);
+      });
+    return this.syncQueue;
+  }
+
+  private async applyConfiguration(): Promise<void> {
+    this.rebuildTlsContexts();
+
+    if (!this.enabled) {
+      this.httpStatus = { port: this.state.httpPort, listening: false, error: null };
+      this.httpsStatus = { port: this.state.httpsPort, listening: false, error: null };
+      return;
+    }
+
+    await this.reconcileHttpListener(this.state.httpPort);
+    await this.reconcileHttpsListener(this.state.httpsPort);
+    await this.reconcileStreams(this.state.streams);
+  }
+
+  private async closeHttpServer(srv: http.Server | https.Server | null): Promise<void> {
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      try {
+        srv.close(() => resolve());
+        if ('closeAllConnections' in srv && typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections();
+        }
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  private async reconcileHttpListener(port: number): Promise<void> {
+    if (this.httpServer && this.httpStatus.listening && this.activeHttpPort === port) {
+      return;
+    }
+    await this.closeHttpServer(this.httpServer);
+    this.httpServer = null;
+    this.activeHttpPort = null;
+
+    const srv = http.createServer((req, res) => {
+      this.handleHttpRequest(req, res, false);
+    });
+    srv.on('upgrade', (req, socket, head) => {
+      this.handleUpgrade(req, socket as net.Socket, head, false);
+    });
+
+    await new Promise<void>((resolve) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        const msg = formatBindError(port, err);
+        console.warn(`[FerroProxy] HTTP-Proxy: ${msg}`);
+        this.httpStatus = { port, listening: false, error: msg };
+        this.httpServer = null;
+        resolve();
+      };
+      srv.once('error', onError);
+      srv.listen(port, '0.0.0.0', () => {
+        srv.removeListener('error', onError);
+        srv.on('error', (err) => {
+          console.warn('[FerroProxy] HTTP-Listener Fehler:', err.message);
+        });
+        this.httpServer = srv;
+        this.activeHttpPort = port;
+        this.httpStatus = { port, listening: true, error: null };
+        console.log(`[FerroProxy] Live HTTP-Proxy aktiv auf Port :${port}`);
+        resolve();
+      });
+    });
+  }
+
+  private async reconcileHttpsListener(port: number): Promise<void> {
+    if (this.httpsServer && this.httpsStatus.listening && this.activeHttpsPort === port) {
+      return;
+    }
+    await this.closeHttpServer(this.httpsServer);
+    this.httpsServer = null;
+    this.activeHttpsPort = null;
+
+    const fallback = this.ensureFallbackCertificate();
+    if (!fallback) {
+      this.httpsStatus = {
+        port,
+        listening: false,
+        error: 'OpenSSL nicht verfügbar — HTTPS-Fallback-Zertifikat konnte nicht erzeugt werden.',
+      };
+      return;
+    }
+
+    const srv = https.createServer(
+      {
+        cert: fallback.cert,
+        key: fallback.key,
+        minVersion: 'TLSv1.2',
+        SNICallback: (servername, cb) => {
+          const ctx = this.resolveSniContext(servername);
+          if (ctx) cb(null, ctx);
+          else cb(null, undefined);
+        },
+      },
+      (req, res) => {
+        this.handleHttpRequest(req, res, true);
+      }
+    );
+    srv.on('upgrade', (req, socket, head) => {
+      this.handleUpgrade(req, socket as net.Socket, head, true);
+    });
+
+    await new Promise<void>((resolve) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        const msg = formatBindError(port, err);
+        console.warn(`[FerroProxy] HTTPS-Proxy: ${msg}`);
+        this.httpsStatus = { port, listening: false, error: msg };
+        this.httpsServer = null;
+        resolve();
+      };
+      srv.once('error', onError);
+      srv.listen(port, '0.0.0.0', () => {
+        srv.removeListener('error', onError);
+        srv.on('error', (err) => {
+          console.warn('[FerroProxy] HTTPS-Listener Fehler:', err.message);
+        });
+        this.httpsServer = srv;
+        this.activeHttpsPort = port;
+        this.httpsStatus = { port, listening: true, error: null };
+        console.log(
+          `[FerroProxy] Live HTTPS-Proxy (TLS/SNI) aktiv auf Port :${port} (${this.sniContexts.size} SNI-Domains)`
+        );
+        resolve();
+      });
+    });
+  }
+
+  private async reconcileStreams(streams: StreamRule[]): Promise<void> {
+    const desired = new Map<string, { rule: StreamRule; protocol: 'tcp' | 'udp'; key: string }>();
+
+    for (const rule of streams) {
+      if (!rule.enabled) continue;
+      if (rule.tcpForwarding) {
+        const id = `${rule.id}:tcp`;
+        desired.set(id, {
+          rule,
+          protocol: 'tcp',
+          key: `tcp:${rule.incomingPort}->${rule.forwardingHost}:${rule.forwardingPort}`,
+        });
+      }
+      if (rule.udpForwarding) {
+        const id = `${rule.id}:udp`;
+        desired.set(id, {
+          rule,
+          protocol: 'udp',
+          key: `udp:${rule.incomingPort}->${rule.forwardingHost}:${rule.forwardingPort}`,
+        });
+      }
+    }
+
+    // Close removed or changed stream listeners
+    for (const [id, managed] of [...this.managedStreams.entries()]) {
+      const want = desired.get(id);
+      if (!want || want.key !== managed.key) {
+        await managed.close();
+        this.managedStreams.delete(id);
+      }
+    }
+
+    // Start new or changed stream listeners
+    for (const [id, want] of desired.entries()) {
+      if (this.managedStreams.has(id)) continue;
+      if (want.protocol === 'tcp') {
+        const managed = await this.startTcpStream(id, want.rule, want.key);
+        this.managedStreams.set(id, managed);
+      } else {
+        const managed = await this.startUdpStream(id, want.rule, want.key);
+        this.managedStreams.set(id, managed);
+      }
+    }
+  }
+
+  private startTcpStream(id: string, rule: StreamRule, key: string): Promise<ManagedStream> {
+    const target = `${rule.forwardingHost}:${rule.forwardingPort}`;
+    const server = net.createServer((clientSock) => {
+      const upstreamSock = net.connect({
+        host: rule.forwardingHost,
+        port: rule.forwardingPort,
+      });
+      clientSock.setTimeout(120_000, () => clientSock.destroy());
+      upstreamSock.setTimeout(120_000, () => upstreamSock.destroy());
+
+      clientSock.pipe(upstreamSock);
+      upstreamSock.pipe(clientSock);
+
+      const teardown = () => {
+        if (!clientSock.destroyed) clientSock.destroy();
+        if (!upstreamSock.destroyed) upstreamSock.destroy();
+      };
+      clientSock.on('error', teardown);
+      upstreamSock.on('error', teardown);
+      clientSock.on('close', teardown);
+      upstreamSock.on('close', teardown);
+    });
+
+    return new Promise((resolve) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        const msg = formatBindError(rule.incomingPort, err);
+        console.warn(`[FerroProxy] TCP-Stream :${rule.incomingPort}: ${msg}`);
+        resolve({
+          key,
+          status: {
+            id,
+            incomingPort: rule.incomingPort,
+            protocol: 'tcp',
+            target,
+            listening: false,
+            error: msg,
+          },
+          close: async () => {},
+        });
+      };
+      server.once('error', onError);
+      server.listen(rule.incomingPort, '0.0.0.0', () => {
+        server.removeListener('error', onError);
+        server.on('error', (err) => {
+          console.warn(`[FerroProxy] TCP-Stream :${rule.incomingPort} Fehler:`, err.message);
+        });
+        console.log(`[FerroProxy] TCP-Stream aktiv: :${rule.incomingPort} -> ${target}`);
+        resolve({
+          key,
+          status: {
+            id,
+            incomingPort: rule.incomingPort,
+            protocol: 'tcp',
+            target,
+            listening: true,
+            error: null,
+          },
+          close: () =>
+            new Promise<void>((res) => {
+              try {
+                server.close(() => res());
+              } catch {
+                res();
+              }
+            }),
+        });
+      });
+    });
+  }
+
+  private startUdpStream(id: string, rule: StreamRule, key: string): Promise<ManagedStream> {
+    const target = `${rule.forwardingHost}:${rule.forwardingPort}`;
+    const socket = dgram.createSocket('udp4');
+    const sessions = new Map<string, { sock: dgram.Socket; timer: NodeJS.Timeout }>();
+
+    const cleanupSession = (clientKey: string) => {
+      const entry = sessions.get(clientKey);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      sessions.delete(clientKey);
+      try {
+        entry.sock.close();
+      } catch {
+        // Ignore
+      }
+    };
+
+    socket.on('message', (msg, rinfo) => {
+      const clientKey = `${rinfo.address}:${rinfo.port}`;
+      let entry = sessions.get(clientKey);
+      if (!entry) {
+        if (sessions.size >= 512) {
+          const oldest = sessions.keys().next().value;
+          if (oldest) cleanupSession(oldest);
+        }
+        const upstreamSock = dgram.createSocket('udp4');
+        upstreamSock.on('message', (reply) => {
+          socket.send(reply, rinfo.port, rinfo.address);
+        });
+        upstreamSock.on('error', () => cleanupSession(clientKey));
+        const timer = setTimeout(() => cleanupSession(clientKey), 60_000);
+        entry = { sock: upstreamSock, timer };
+        sessions.set(clientKey, entry);
+      } else {
+        entry.timer.refresh();
+      }
+      entry.sock.send(msg, rule.forwardingPort, rule.forwardingHost);
+    });
+
+    return new Promise((resolve) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        const msg = formatBindError(rule.incomingPort, err);
+        console.warn(`[FerroProxy] UDP-Stream :${rule.incomingPort}: ${msg}`);
+        try {
+          socket.close();
+        } catch {
+          // Ignore
+        }
+        resolve({
+          key,
+          status: {
+            id,
+            incomingPort: rule.incomingPort,
+            protocol: 'udp',
+            target,
+            listening: false,
+            error: msg,
+          },
+          close: async () => {},
+        });
+      };
+      socket.once('error', onError);
+      socket.bind(rule.incomingPort, '0.0.0.0', () => {
+        socket.removeListener('error', onError);
+        socket.on('error', (err) => {
+          console.warn(`[FerroProxy] UDP-Stream :${rule.incomingPort} Fehler:`, err.message);
+        });
+        console.log(`[FerroProxy] UDP-Stream aktiv: :${rule.incomingPort} -> ${target}`);
+        resolve({
+          key,
+          status: {
+            id,
+            incomingPort: rule.incomingPort,
+            protocol: 'udp',
+            target,
+            listening: true,
+            error: null,
+          },
+          close: () =>
+            new Promise<void>((res) => {
+              for (const k of [...sessions.keys()]) cleanupSession(k);
+              try {
+                socket.close(() => res());
+              } catch {
+                res();
+              }
+            }),
+        });
+      });
+    });
+  }
+
+  private isBlockedByCrowdSec(clientIp: string): boolean {
+    if (!this.state.crowdsec.enabled) return false;
+    return this.state.crowdsec.decisions.some(
+      (d) =>
+        (d.type === 'ban' || d.type === 'captcha') &&
+        ipMatchesCidr(clientIp, d.value)
+    );
+  }
+
+  private sendWellKnown(res: http.ServerResponse, entry: WellKnownEntry): void {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (entry.corsEnabled) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    if (entry.customHeaders) {
+      for (const [k, v] of Object.entries(entry.customHeaders)) {
+        if (isValidHeaderName(k) && isValidHeaderValue(v)) {
+          res.setHeader(k, v);
+        }
+      }
+    }
+    if (entry.responseMode === 'redirect' && entry.redirectUrl) {
+      try {
+        const parsed = new URL(entry.redirectUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          res.statusCode = entry.redirectCode || 302;
+          res.setHeader('Location', entry.redirectUrl);
+          res.end();
+          return;
+        }
+      } catch {
+        // Fall through to 404
+      }
+      res.statusCode = 404;
+      res.end('404 Not Found');
+      return;
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', entry.contentType || 'text/plain; charset=utf-8');
+    res.setHeader(
+      'Cache-Control',
+      entry.cacheControlSecs > 0 ? `public, max-age=${entry.cacheControlSecs}` : 'no-cache'
+    );
+    res.end(entry.body);
+  }
+
+  private sendDefaultPage(
+    res: http.ServerResponse,
+    host: string,
+    rawUrl: string,
+    pathname: string
+  ): void {
+    const dp = this.state.defaultPage;
+    const scopeMatches =
+      dp.scope === 'all_unmatched' || hostInKnownZones(this.state, host);
+
+    if (!scopeMatches || dp.mode === 'not_found') {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('404 Not Found');
+      return;
+    }
+
+    if (dp.mode === 'redirect') {
+      const targetBase = (dp.redirectUrl || '').trim();
+      let validTarget = false;
+      try {
+        const parsed = new URL(targetBase);
+        validTarget =
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          !parsed.username &&
+          !parsed.password &&
+          !/[\r\n\0\s]/.test(targetBase);
+      } catch {
+        validTarget = false;
+      }
+
+      if (!validTarget) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('404 Not Found');
+        return;
+      }
+
+      const location = dp.preservePath
+        ? `${targetBase.replace(/\/+$/, '')}${sanitizePreservePath(rawUrl)}`
+        : targetBase;
+      res.statusCode = dp.redirectCode || 302;
+      res.setHeader('Location', location);
+      res.setHeader('Cache-Control', 'no-store');
+      res.end();
+      return;
+    }
+
+    // HTML mode
+    const safeHost = escapeHtml(host || 'unbekannt');
+    const safePath = escapeHtml(pathname || '/');
+    const html = (dp.htmlContent || '')
+      .replace(/\{\{host\}\}/g, safeHost)
+      .replace(/\{\{path\}\}/g, safePath);
+
+    res.statusCode = dp.htmlStatusCode || 404;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(html);
+  }
+
+  private handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    isTls: boolean
+  ): void {
+    this.totalProxiedRequests += 1;
+    const clientIp = normalizeIp(req.socket.remoteAddress);
+    const host = extractHostHeader(req);
+    const rawUrl = req.url || '/';
+    let pathname = '/';
+    try {
+      pathname = new URL(rawUrl, 'http://ferroproxy.local').pathname;
+    } catch {
+      pathname = rawUrl.split('?')[0] || '/';
+    }
+
+    // 1. Custom /.well-known/* with security bypass (e.g. ACME HTTP-01)
+    const wkBypass = matchWellKnown(this.state.wellKnownEntries, host, pathname, true);
+    if (wkBypass) {
+      this.sendWellKnown(res, wkBypass);
+      return;
+    }
+
+    // 2. Match ProxyHost or RedirectionHost
+    const proxyHost = findProxyHost(this.state.proxyHosts, host);
+    const redirHost = proxyHost ? null : findRedirectionHost(this.state.redirectionHosts, host);
+
+    // 3. Force SSL (HTTP -> HTTPS 301)
+    if (!isTls && (proxyHost?.forceSsl || redirHost?.forceSsl) && /^[a-z0-9._\-\[\]]+$/i.test(host)) {
+      const httpsPort = this.state.httpsPort || 443;
+      const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
+      const safePath = rawUrl.startsWith('/') ? rawUrl.replace(/[\r\n\0]/g, '') : '/';
+      res.statusCode = 301;
+      res.setHeader('Location', `https://${host}${portSuffix}${safePath}`);
+      res.end();
+      return;
+    }
+
+    // 4. Custom /.well-known/* (standard, after optional SSL upgrade)
+    const wkNormal = matchWellKnown(this.state.wellKnownEntries, host, pathname, false);
+    if (wkNormal) {
+      this.sendWellKnown(res, wkNormal);
+      return;
+    }
+
+    // 5. Redirection Host
+    if (redirHost) {
+      const targetScheme =
+        redirHost.forwardScheme === '$scheme' ? (isTls ? 'https' : 'http') : redirHost.forwardScheme;
+      const base = `${targetScheme}://${redirHost.forwardDomainName}`;
+      const location = redirHost.preservePath
+        ? `${base.replace(/\/+$/, '')}${sanitizePreservePath(rawUrl)}`
+        : base;
+      res.statusCode = redirHost.httpCode || 301;
+      res.setHeader('Location', location);
+      res.end();
+      return;
+    }
+
+    // 6. Default-Seite (Fallback) when no host matches
+    if (!proxyHost) {
+      this.sendDefaultPage(res, host, rawUrl, pathname);
+      return;
+    }
+
+    // 7. CrowdSec IP check
+    if (this.isBlockedByCrowdSec(clientIp)) {
+      res.statusCode = 403;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('403 Forbidden — Blocked by CrowdSec');
+      return;
+    }
+
+    // 8. Access List (IP CIDR + Basic Auth)
+    if (proxyHost.accessListId) {
+      const acl = this.state.accessLists.find((a) => a.id === proxyHost.accessListId);
+      if (acl) {
+        const decision = checkAccessList(acl, clientIp, req.headers.authorization);
+        if (!decision.allowed) {
+          if (decision.requireBasicAuth) {
+            res.statusCode = 401;
+            res.setHeader('WWW-Authenticate', 'Basic realm="FerroProxy"');
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.end('401 Unauthorized');
+          } else {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.end('403 Forbidden — Access List');
+          }
+          return;
+        }
+      }
+    }
+
+    // 9. Block Common Exploits
+    if (proxyHost.blockExploits) {
+      let decoded = rawUrl;
+      try {
+        decoded = decodeURIComponent(rawUrl);
+      } catch {
+        // Keep rawUrl
+      }
+      if (EXPLOIT_PATTERNS.some((re) => re.test(decoded) || re.test(rawUrl))) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('403 Forbidden');
+        return;
+      }
+    }
+
+    // 10. Resolve Upstream Target (Custom Locations longest-prefix match)
+    let targetScheme = proxyHost.forwardScheme;
+    let targetHost = proxyHost.forwardHost;
+    let targetPort = proxyHost.forwardPort;
+    let upstreamPath = rawUrl;
+
+    let locationCustomHeaders: Record<string, string> = {};
+    if (proxyHost.locations.length > 0) {
+      const sorted = [...proxyHost.locations].sort((a, b) => b.path.length - a.path.length);
+      const matchedLoc = sorted.find((loc) => pathname.startsWith(loc.path));
+      if (matchedLoc) {
+        targetScheme = matchedLoc.forwardScheme;
+        targetHost = matchedLoc.forwardHost;
+        targetPort = matchedLoc.forwardPort;
+        locationCustomHeaders = matchedLoc.customHeaders || {};
+        if (matchedLoc.stripPrefix) {
+          const rest = rawUrl.slice(matchedLoc.path.length);
+          upstreamPath = rest.startsWith('/') ? rest : `/${rest}`;
+        }
+      }
+    }
+
+    // 11. Forward HTTP/HTTPS request to upstream
+    const outgoingHeaders: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      const lower = k.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+      if (v !== undefined) outgoingHeaders[k] = v;
+    }
+
+    const existingXff = req.headers['x-forwarded-for'];
+    outgoingHeaders['x-forwarded-for'] = existingXff
+      ? `${Array.isArray(existingXff) ? existingXff.join(', ') : existingXff}, ${clientIp}`
+      : clientIp;
+    outgoingHeaders['x-real-ip'] = clientIp;
+    outgoingHeaders['x-forwarded-proto'] = isTls ? 'https' : 'http';
+    outgoingHeaders['x-forwarded-host'] = req.headers.host || host;
+
+    const mergedCustomHeaders = {
+      ...(proxyHost.customHeaders || {}),
+      ...locationCustomHeaders,
+    };
+    for (const [name, value] of Object.entries(mergedCustomHeaders)) {
+      if (isValidHeaderName(name) && isValidHeaderValue(value)) {
+        outgoingHeaders[name] = value;
+      }
+    }
+
+    const requestOptions: https.RequestOptions = {
+      hostname: targetHost,
+      port: targetPort,
+      path: upstreamPath,
+      method: req.method,
+      headers: outgoingHeaders,
+      timeout: 60_000,
+      ...(targetScheme === 'https' ? { rejectUnauthorized: false } : {}),
+    };
+
+    const transport = targetScheme === 'https' ? https : http;
+    const upstreamReq = transport.request(requestOptions, (upstreamRes) => {
+      const responseHeaders: http.OutgoingHttpHeaders = {};
+      for (const [k, v] of Object.entries(upstreamRes.headers)) {
+        const lower = k.toLowerCase();
+        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+        if (v !== undefined) responseHeaders[k] = v;
+      }
+      if (isTls && proxyHost.hstsEnabled) {
+        responseHeaders['strict-transport-security'] = proxyHost.hstsSubdomains
+          ? 'max-age=31536000; includeSubDomains'
+          : 'max-age=31536000';
+      }
+      for (const [name, value] of Object.entries(mergedCustomHeaders)) {
+        if (isValidHeaderName(name) && isValidHeaderValue(value)) {
+          responseHeaders[name] = value;
+        }
+      }
+
+      res.writeHead(upstreamRes.statusCode || 502, responseHeaders);
+      upstreamRes.pipe(res);
+    });
+
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy();
+      if (!res.headersSent) {
+        res.statusCode = 504;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('504 Gateway Timeout');
+      }
+    });
+
+    upstreamReq.on('error', () => {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('502 Bad Gateway');
+      } else {
+        res.end();
+      }
+    });
+
+    req.on('aborted', () => upstreamReq.destroy());
+    req.pipe(upstreamReq);
+  }
+
+  private handleUpgrade(
+    req: http.IncomingMessage,
+    clientSocket: net.Socket,
+    head: Buffer,
+    isTls: boolean
+  ): void {
+    const clientIp = normalizeIp(req.socket.remoteAddress);
+    const host = extractHostHeader(req);
+    const rawUrl = req.url || '/';
+    let pathname = '/';
+    try {
+      pathname = new URL(rawUrl, 'http://ferroproxy.local').pathname;
+    } catch {
+      pathname = rawUrl.split('?')[0] || '/';
+    }
+
+    const proxyHost = findProxyHost(this.state.proxyHosts, host);
+    if (!proxyHost || !proxyHost.websocketSupport) {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+
+    if (this.isBlockedByCrowdSec(clientIp)) {
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+
+    if (proxyHost.accessListId) {
+      const acl = this.state.accessLists.find((a) => a.id === proxyHost.accessListId);
+      if (acl) {
+        const decision = checkAccessList(acl, clientIp, req.headers.authorization);
+        if (!decision.allowed) {
+          clientSocket.write(
+            decision.requireBasicAuth
+              ? 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="FerroProxy"\r\nConnection: close\r\n\r\n'
+              : 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'
+          );
+          clientSocket.destroy();
+          return;
+        }
+      }
+    }
+
+    let targetScheme = proxyHost.forwardScheme;
+    let targetHost = proxyHost.forwardHost;
+    let targetPort = proxyHost.forwardPort;
+    if (proxyHost.locations.length > 0) {
+      const sorted = [...proxyHost.locations].sort((a, b) => b.path.length - a.path.length);
+      const matchedLoc = sorted.find((loc) => pathname.startsWith(loc.path));
+      if (matchedLoc) {
+        targetScheme = matchedLoc.forwardScheme;
+        targetHost = matchedLoc.forwardHost;
+        targetPort = matchedLoc.forwardPort;
+      }
+    }
+
+    const connectCb = () => {
+      const safeUpgradePath = rawUrl.replace(/[\r\n\0]/g, '') || '/';
+      const safeMethod = /^[A-Z]+$/.test(req.method || '') ? req.method! : 'GET';
+      const lines: string[] = [`${safeMethod} ${safeUpgradePath} HTTP/1.1`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i];
+        const v = req.rawHeaders[i + 1];
+        if (!k || v === undefined) continue;
+        if (!isValidHeaderName(k) || !isValidHeaderValue(v)) continue;
+        const lower = k.toLowerCase();
+        if (lower === 'x-forwarded-for' || lower === 'x-forwarded-proto' || lower === 'x-real-ip') {
+          continue;
+        }
+        lines.push(`${k}: ${v}`);
+      }
+      lines.push(`X-Forwarded-For: ${clientIp}`);
+      lines.push(`X-Real-IP: ${clientIp}`);
+      lines.push(`X-Forwarded-Proto: ${isTls ? 'https' : 'http'}`);
+      lines.push('\r\n');
+
+      upstreamSocket.write(lines.join('\r\n'));
+      if (head.length > 0) upstreamSocket.write(head);
+      clientSocket.pipe(upstreamSocket);
+      upstreamSocket.pipe(clientSocket);
+    };
+
+    const upstreamSocket: net.Socket =
+      targetScheme === 'https'
+        ? tls.connect(
+            {
+              host: targetHost,
+              port: targetPort,
+              servername: targetHost,
+              rejectUnauthorized: false,
+            },
+            connectCb
+          )
+        : net.connect({ host: targetHost, port: targetPort }, connectCb);
+
+    const teardown = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    };
+    upstreamSocket.on('error', () => {
+      try {
+        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      } catch {
+        // Ignore
+      }
+      teardown();
+    });
+    clientSocket.on('error', teardown);
+    clientSocket.on('close', teardown);
+    upstreamSocket.on('close', teardown);
+  }
+
+  public getStatus(persistenceActive: boolean): ProxyRuntimeStatus {
+    return {
+      enabled: this.enabled,
+      http: { ...this.httpStatus },
+      https: { ...this.httpsStatus },
+      streams: [...this.managedStreams.values()].map((m) => ({ ...m.status })),
+      loadedTlsDomains: this.sniContexts.size,
+      hasFallbackCert: this.fallbackContext !== null,
+      persistenceActive,
+      dataDir: this.dataDir,
+      totalProxiedRequests: this.totalProxiedRequests,
+    };
+  }
+
+  public async stop(): Promise<void> {
+    await this.closeHttpServer(this.httpServer);
+    await this.closeHttpServer(this.httpsServer);
+    this.httpServer = null;
+    this.httpsServer = null;
+    for (const managed of this.managedStreams.values()) {
+      await managed.close();
+    }
+    this.managedStreams.clear();
+  }
+}
