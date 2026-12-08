@@ -238,7 +238,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </div>
         <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
-          HTTP :{state.httpPort} · HTTPS :{state.httpsPort} · API :{state.adminPort}
+          HTTP :{state.httpPort} · HTTPS :{state.httpsPort}
         </div>
       </div>
     </div>
