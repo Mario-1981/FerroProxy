@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,11 +7,13 @@ import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import QRCode from 'qrcode';
+import { issueAcmeCertificate, validatePemPair } from './server/acmeService.ts';
 import { PersistenceManager } from './server/persistence.ts';
 import { LiveProxyEngine } from './server/proxyEngine.ts';
 import { INITIAL_PROXY_STATE } from './src/data/initialState.ts';
 import type {
   AccessList,
+  AcmeChallenge,
   AdminSecurityConfig,
   AdminSecurityKeyInfo,
   AdminUser,
@@ -21,6 +24,7 @@ import type {
   CrowdSecConfig,
   DefaultPageConfig,
   DefaultPageHtmlStatus,
+  DnsProvider,
   GeoIpConfig,
   HostGeoIpMode,
   ProxyHost,
@@ -92,7 +96,8 @@ const revokedTokens = new Map<string, number>(); // jti -> exp (Unix-Sekunden), 
 const authRateLimiter = new Map<string, { count: number; resetAt: number }>();
 const certExportRateLimiter = new Map<string, { count: number; resetAt: number }>();
 const certPemStore = new Map<string, { fullchainPem: string; privkeyPem: string; etag: string }>();
-const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher)
+const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher / auth.json)
+const certDnsTokenStore = new Map<string, string>(); // certId -> DNS-01 API-Token (nur serverseitig in auth.json)
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 15;
 const CERT_EXPORT_WINDOW_MS = 60 * 1000;
@@ -132,6 +137,7 @@ function hydrateFromPersistence(): void {
     }
     for (const [k, v] of loadedAuth.certPems || []) certPemStore.set(k, v);
     for (const [k, v] of loadedAuth.certSyncTokens || []) certSyncTokenStore.set(k, v);
+    for (const [k, v] of loadedAuth.certDnsTokens || []) certDnsTokenStore.set(k, v);
   }
 }
 
@@ -152,6 +158,7 @@ function persistAll(): void {
     webauthn: [...webauthnStore.entries()],
     certPems: [...certPemStore.entries()],
     certSyncTokens: [...certSyncTokenStore.entries()],
+    certDnsTokens: [...certDnsTokenStore.entries()],
   });
   for (const [certId, pem] of certPemStore.entries()) {
     persistence.writeCertFiles(certId, pem.fullchainPem, pem.privkeyPem);
@@ -332,79 +339,44 @@ function derUtcTime(date: Date): Buffer {
   return derTag(0x17, Buffer.from(`${yy}${mm}${dd}${hh}${mi}${ss}Z`, 'ascii'));
 }
 
-function generateSelfSignedPemForCert(cert: TlsCertificate): {
-  fullchainPem: string;
-  privkeyPem: string;
-  etag: string;
-  fingerprint: string;
-} {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-  const spkiDer = publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
-  const privkeyPem = (privateKey.export({ format: 'pem', type: 'pkcs8' }) as string).trim() + '\n';
-
-  const primaryDomain = (cert.domainNames[0] || 'localhost').slice(0, 64);
-  const serial = crypto.randomBytes(16);
-  serial[0] &= 0x7f;
-  if (serial[0] === 0) serial[0] = 1;
-
-  // OID 1.2.840.10045.4.3.2 = ecdsa-with-SHA256
-  const sigAlg = derSequence([derOid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
-  // OID 2.5.4.3 = commonName, OID 2.5.4.10 = organizationName
-  const name = derSequence([
-    derSet([derSequence([derOid([0x55, 0x04, 0x0a]), derTag(0x0c, Buffer.from('FerroProxy', 'utf8'))])]),
-    derSet([derSequence([derOid([0x55, 0x04, 0x03]), derTag(0x0c, Buffer.from(primaryDomain, 'utf8'))])]),
-  ]);
-
-  const notBefore = new Date(`${cert.issuedAt || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
-  const notAfter = new Date(`${cert.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)}T23:59:59Z`);
-  const safeBefore = Number.isNaN(notBefore.getTime()) ? new Date() : notBefore;
-  const safeAfter = Number.isNaN(notAfter.getTime()) ? new Date(Date.now() + 90 * 86400_000) : notAfter;
-
-  // SAN extension (OID 2.5.29.17)
-  const sanEntries = (cert.domainNames.length > 0 ? cert.domainNames : ['localhost']).map((d) =>
-    derTag(0x82, Buffer.from(d, 'ascii'))
+function readPermittedPemFile(filePath: string): string | null {
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('..')) return null;
+  const resolved = path.resolve(trimmed);
+  const allowedDirs = ['/data/certs', '/etc/letsencrypt'];
+  if (persistence.dataDir) {
+    allowedDirs.push(path.resolve(persistence.dataDir, 'certs'));
+  }
+  const permitted = allowedDirs.some(
+    (dir) => resolved === dir || resolved.startsWith(dir + path.sep)
   );
-  const sanExt = derSequence([
-    derOid([0x55, 0x1d, 0x11]),
-    derTag(0x04, derSequence(sanEntries)),
-  ]);
-  const extensions = derTag(0xa3, derSequence([sanExt]));
-
-  const tbs = derSequence([
-    derTag(0xa0, derInteger(Buffer.from([0x02]))), // v3
-    derInteger(serial),
-    sigAlg,
-    name,
-    derSequence([derUtcTime(safeBefore), derUtcTime(safeAfter)]),
-    name,
-    spkiDer,
-    extensions,
-  ]);
-
-  const signature = crypto.sign('sha256', tbs, privateKey);
-  const certDer = derSequence([tbs, sigAlg, derBitString(signature)]);
-  const b64 = certDer.toString('base64');
-  const lines = b64.match(/.{1,64}/g) || [];
-  const fullchainPem = `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
-
-  const fpBytes = crypto.createHash('sha256').update(certDer).digest('hex').toUpperCase();
-  const fpPairs = fpBytes.slice(0, 24).match(/.{2}/g) || [];
-  const fingerprint = `SHA256:${fpPairs.join(':')}`;
-  const etag = sha256Hex(`${fullchainPem}\n${cert.expiresAt}`);
-  return { fullchainPem, privkeyPem, etag, fingerprint };
+  if (!permitted) return null;
+  try {
+    if (!fs.existsSync(resolved)) return null;
+    return fs.readFileSync(resolved, 'utf8');
+  } catch {
+    return null;
+  }
 }
 
-function ensureCertPemMaterial(cert: TlsCertificate): { fullchainPem: string; privkeyPem: string; etag: string } {
+function getCertPemMaterial(
+  cert: TlsCertificate
+): { fullchainPem: string; privkeyPem: string; etag: string } | null {
   const existing = certPemStore.get(cert.id);
   if (existing) return existing;
-  const generated = generateSelfSignedPemForCert(cert);
-  const entry = {
-    fullchainPem: generated.fullchainPem,
-    privkeyPem: generated.privkeyPem,
-    etag: generated.etag,
-  };
-  certPemStore.set(cert.id, entry);
-  return entry;
+
+  const fullchainPem = readPermittedPemFile(cert.certPath);
+  const privkeyPem = readPermittedPemFile(cert.keyPath);
+  if (fullchainPem && privkeyPem) {
+    const entry = {
+      fullchainPem,
+      privkeyPem,
+      etag: sha256Hex(`${fullchainPem}\n${cert.expiresAt}`),
+    };
+    certPemStore.set(cert.id, entry);
+    return entry;
+  }
+  return null;
 }
 
 function computePemFingerprint(fullchainPem: string): string {
@@ -2586,104 +2558,244 @@ function buildApp(): express.Express {
     res.json(state);
   });
 
-  app.post('/api/v1/certificates', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    const body = req.body as TlsCertificate & { fullchainPem?: string; privkeyPem?: string };
+  app.post('/api/v1/certificates', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    const body = req.body as TlsCertificate & {
+      fullchainPem?: string;
+      privkeyPem?: string;
+      dnsToken?: string;
+    };
     if (!body || !Array.isArray(body.domainNames) || body.domainNames.length === 0) {
       res.status(400).json({ error: 'Mindestens eine Domain für das Zertifikat ist erforderlich.' });
       return;
     }
-    const cleanDomains = body.domainNames.map((d) => String(d).trim().toLowerCase()).filter(Boolean);
+    const cleanDomains = [
+      ...new Set(body.domainNames.map((d) => String(d).trim().toLowerCase()).filter(Boolean)),
+    ];
     if (cleanDomains.length === 0 || cleanDomains.some((d) => !isSafeDomainPattern(d))) {
       res.status(400).json({ error: 'Ungültige Domain im Zertifikat.' });
       return;
     }
-    if (!isSafePemPath(String(body.certPath || '')) || !isSafePemPath(String(body.keyPath || ''))) {
-      res.status(400).json({ error: 'Ungültiger Zertifikats- oder Schlüsselpfad (keine ".." erlaubt).' });
-      return;
+
+    const provider = body.provider === 'custom' ? 'custom' : 'letsencrypt';
+    const certId = String(body.id || `cert-${Date.now()}`).replace(/[^A-Za-z0-9_-]/g, '_');
+    const certsBaseDir = persistence.dataDir ? path.join(persistence.dataDir, 'certs') : '/data/certs';
+
+    if (provider === 'letsencrypt') {
+      const acmeChallenge: AcmeChallenge = body.acmeChallenge === 'dns-01' ? 'dns-01' : 'http-01';
+      const acmeEmail = String(body.acmeEmail || '').trim();
+      const acmeStaging = Boolean(body.acmeStaging);
+      const dnsProvider: DnsProvider | undefined =
+        acmeChallenge === 'dns-01' &&
+        (body.dnsProvider === 'cloudflare' ||
+          body.dnsProvider === 'hetzner' ||
+          body.dnsProvider === 'duckdns')
+          ? body.dnsProvider
+          : undefined;
+      const dnsToken = typeof body.dnsToken === 'string' ? body.dnsToken.trim() : '';
+
+      try {
+        const issued = await issueAcmeCertificate({
+          domains: cleanDomains,
+          email: acmeEmail,
+          challenge: acmeChallenge,
+          staging: acmeStaging,
+          dnsProvider,
+          dnsToken,
+          proxyEngine,
+          persistence,
+        });
+
+        const fullchainNorm = `${issued.fullchainPem.trim()}\n`;
+        const privkeyNorm = `${issued.privkeyPem.trim()}\n`;
+        const sanitizedCert: TlsCertificate = {
+          id: certId,
+          niceName: String(body.niceName || `Let’s Encrypt — ${cleanDomains[0]}`).trim(),
+          provider: 'letsencrypt',
+          domainNames: cleanDomains,
+          acmeEmail,
+          acmeChallenge,
+          acmeStaging,
+          dnsProvider,
+          hasDnsToken: Boolean(acmeChallenge === 'dns-01' && dnsToken),
+          issuer: issued.issuer,
+          autoRenew: Boolean(body.autoRenew),
+          issuedAt: issued.issuedAt,
+          expiresAt: issued.expiresAt,
+          fingerprint: issued.fingerprint,
+          certPath: path.join(certsBaseDir, `${certId}-fullchain.pem`),
+          keyPath: path.join(certsBaseDir, `${certId}-privkey.pem`),
+          hasPemMaterial: true,
+        };
+
+        certPemStore.set(certId, {
+          fullchainPem: fullchainNorm,
+          privkeyPem: privkeyNorm,
+          etag: sha256Hex(`${fullchainNorm}\n${sanitizedCert.expiresAt}`),
+        });
+        if (acmeChallenge === 'dns-01' && dnsToken) {
+          certDnsTokenStore.set(certId, dnsToken);
+        }
+
+        state.certificates = [sanitizedCert, ...state.certificates];
+        appendAudit(
+          req.authUser!.email,
+          req.clientIpNormalized || '127.0.0.1',
+          `Let's Encrypt ${acmeStaging ? 'Staging ' : ''}Zertifikat ausgestellt (${acmeChallenge.toUpperCase()})`,
+          'Zertifikat',
+          sanitizedCert.domainNames.join(', ')
+        );
+        await proxyEngine.syncFromState(state, certPemStore);
+        res.json(state);
+        return;
+      } catch (err) {
+        res.status(422).json({ error: (err as Error).message });
+        return;
+      }
     }
+
+    // provider === 'custom'
     const rawFullchain = typeof body.fullchainPem === 'string' ? body.fullchainPem.trim() : '';
     const rawPrivkey = typeof body.privkeyPem === 'string' ? body.privkeyPem.trim() : '';
-    if (rawFullchain && !rawFullchain.includes('-----BEGIN CERTIFICATE-----')) {
-      res.status(400).json({ error: 'Ungültiges Fullchain-PEM: -----BEGIN CERTIFICATE----- fehlt.' });
+    let certPathInput = String(body.certPath || '').trim();
+    let keyPathInput = String(body.keyPath || '').trim();
+
+    let resolvedFullchain = rawFullchain;
+    let resolvedPrivkey = rawPrivkey;
+
+    if (!resolvedFullchain || !resolvedPrivkey) {
+      if (!isSafePemPath(certPathInput) || !isSafePemPath(keyPathInput)) {
+        res.status(400).json({
+          error:
+            'Bitte Fullchain-PEM und Private-Key-PEM einfügen oder gültige Dateipfade unter /data/certs bzw. /etc/letsencrypt angeben.',
+        });
+        return;
+      }
+      const diskCert = readPermittedPemFile(certPathInput);
+      const diskKey = readPermittedPemFile(keyPathInput);
+      if (!diskCert || !diskKey) {
+        res.status(400).json({
+          error:
+            'Die angegebenen PEM-Dateien konnten unter /data/certs bzw. /etc/letsencrypt nicht gelesen werden. Bitte PEM-Inhalt direkt einfügen oder Pfade prüfen.',
+        });
+        return;
+      }
+      resolvedFullchain = diskCert.trim();
+      resolvedPrivkey = diskKey.trim();
+    } else {
+      certPathInput = path.join(certsBaseDir, `${certId}-fullchain.pem`);
+      keyPathInput = path.join(certsBaseDir, `${certId}-privkey.pem`);
+    }
+
+    let meta;
+    try {
+      meta = validatePemPair(resolvedFullchain, resolvedPrivkey);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
       return;
     }
-    if (rawPrivkey && !/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(rawPrivkey)) {
-      res.status(400).json({ error: 'Ungültiger privater Schlüssel: PEM-Header (PRIVATE KEY) fehlt.' });
-      return;
-    }
-    const certId = String(body.id || `cert-${Date.now()}`);
+
+    const fullchainNorm = `${resolvedFullchain}\n`;
+    const privkeyNorm = `${resolvedPrivkey}\n`;
     const sanitizedCert: TlsCertificate = {
       id: certId,
-      niceName: String(body.niceName || cleanDomains[0]).trim(),
-      provider: body.provider === 'custom' || body.provider === 'synced' ? body.provider : 'letsencrypt',
+      niceName: String(body.niceName || `Eigenes TLS — ${cleanDomains[0]}`).trim(),
+      provider: 'custom',
       domainNames: cleanDomains,
-      acmeEmail: body.acmeEmail ? String(body.acmeEmail).trim() : undefined,
-      acmeChallenge: body.acmeChallenge,
-      autoRenew: Boolean(body.autoRenew),
-      issuedAt: String(body.issuedAt || new Date().toISOString().slice(0, 10)),
-      expiresAt: String(body.expiresAt || new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10)),
-      fingerprint: rawFullchain ? computePemFingerprint(rawFullchain) : String(body.fingerprint || ''),
-      certPath: String(body.certPath).trim(),
-      keyPath: String(body.keyPath).trim(),
+      issuer: meta.issuer,
+      autoRenew: false,
+      issuedAt: meta.issuedAt,
+      expiresAt: meta.expiresAt,
+      fingerprint: meta.fingerprint,
+      certPath: certPathInput,
+      keyPath: keyPathInput,
       hasPemMaterial: true,
     };
-    if (rawFullchain && rawPrivkey) {
-      const fullchainNorm = `${rawFullchain}\n`;
-      const privkeyNorm = `${rawPrivkey}\n`;
-      certPemStore.set(certId, {
-        fullchainPem: fullchainNorm,
-        privkeyPem: privkeyNorm,
-        etag: sha256Hex(`${fullchainNorm}\n${sanitizedCert.expiresAt}`),
-      });
-    } else {
-      const generated = generateSelfSignedPemForCert(sanitizedCert);
-      if (!sanitizedCert.fingerprint) sanitizedCert.fingerprint = generated.fingerprint;
-      certPemStore.set(certId, {
-        fullchainPem: generated.fullchainPem,
-        privkeyPem: generated.privkeyPem,
-        etag: generated.etag,
-      });
-    }
+
+    certPemStore.set(certId, {
+      fullchainPem: fullchainNorm,
+      privkeyPem: privkeyNorm,
+      etag: sha256Hex(`${fullchainNorm}\n${sanitizedCert.expiresAt}`),
+    });
     state.certificates = [sanitizedCert, ...state.certificates];
     appendAudit(
       req.authUser!.email,
       req.clientIpNormalized || '127.0.0.1',
-      'Zertifikat hinzugefügt',
+      'Eigenes TLS-Zertifikat hinterlegt',
       'Zertifikat',
-      sanitizedCert.domainNames[0]
+      sanitizedCert.domainNames.join(', ')
     );
+    await proxyEngine.syncFromState(state, certPemStore);
     res.json(state);
   });
 
-  app.post('/api/v1/certificates/:id/renew', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/v1/certificates/:id/renew', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
     const target = state.certificates.find((c) => c.id === req.params.id);
-    if (target) {
-      const now = new Date();
-      const expires = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
-      target.issuedAt = now.toISOString().slice(0, 10);
-      target.expiresAt = expires.toISOString().slice(0, 10);
-      const regenerated = generateSelfSignedPemForCert(target);
-      target.fingerprint = regenerated.fingerprint;
+    if (!target) {
+      res.status(404).json({ error: 'Zertifikat nicht gefunden.' });
+      return;
+    }
+    if (target.provider !== 'letsencrypt') {
+      res.status(400).json({ error: 'Nur Let’s Encrypt Zertifikate können über ACME verlängert werden.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { dnsToken?: string };
+    const overrideToken = typeof body.dnsToken === 'string' ? body.dnsToken.trim() : '';
+    const dnsToken = overrideToken || certDnsTokenStore.get(target.id) || '';
+    const challenge: AcmeChallenge = target.acmeChallenge === 'dns-01' ? 'dns-01' : 'http-01';
+
+    try {
+      const issued = await issueAcmeCertificate({
+        domains: target.domainNames,
+        email: target.acmeEmail || '',
+        challenge,
+        staging: Boolean(target.acmeStaging),
+        dnsProvider: target.dnsProvider,
+        dnsToken,
+        proxyEngine,
+        persistence,
+      });
+
+      const certsBaseDir = persistence.dataDir ? path.join(persistence.dataDir, 'certs') : '/data/certs';
+      const fullchainNorm = `${issued.fullchainPem.trim()}\n`;
+      const privkeyNorm = `${issued.privkeyPem.trim()}\n`;
+
+      target.issuedAt = issued.issuedAt;
+      target.expiresAt = issued.expiresAt;
+      target.fingerprint = issued.fingerprint;
+      target.issuer = issued.issuer;
+      target.hasPemMaterial = true;
+      target.certPath = path.join(certsBaseDir, `${target.id}-fullchain.pem`);
+      target.keyPath = path.join(certsBaseDir, `${target.id}-privkey.pem`);
+      if (challenge === 'dns-01' && overrideToken) {
+        certDnsTokenStore.set(target.id, overrideToken);
+        target.hasDnsToken = true;
+      }
+
       certPemStore.set(target.id, {
-        fullchainPem: regenerated.fullchainPem,
-        privkeyPem: regenerated.privkeyPem,
-        etag: regenerated.etag,
+        fullchainPem: fullchainNorm,
+        privkeyPem: privkeyNorm,
+        etag: sha256Hex(`${fullchainNorm}\n${target.expiresAt}`),
       });
       appendAudit(
         req.authUser!.email,
         req.clientIpNormalized || '127.0.0.1',
-        'ACME-Zertifikat verlängert',
+        `Let's Encrypt Zertifikat verlängert (${issued.issuer})`,
         'Zertifikat',
-        target.domainNames[0]
+        target.domainNames.join(', ')
       );
+      await proxyEngine.syncFromState(state, certPemStore);
+      res.json(state);
+    } catch (err) {
+      res.status(422).json({ error: (err as Error).message });
     }
-    res.json(state);
   });
 
   app.delete('/api/v1/certificates/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const { id } = req.params;
     state.certificates = state.certificates.filter((c) => c.id !== id);
     certPemStore.delete(id);
+    certDnsTokenStore.delete(id);
     state.proxyHosts = state.proxyHosts.map((h) => (h.certificateId === id ? { ...h, certificateId: null } : h));
     state.redirectionHosts = state.redirectionHosts.map((r) =>
       r.certificateId === id ? { ...r, certificateId: null } : r
@@ -2760,30 +2872,33 @@ function buildApp(): express.Express {
 
     const privateKeyAllowed = Boolean(state.certApi.allowPrivateKeyExport && token.includePrivateKey);
     const accessible = state.certificates.filter((c) => certMatchesAllowedDomains(c, token.allowedDomains));
-    const items = accessible.map((c) => {
-      const pem = ensureCertPemMaterial(c);
-      return {
-        id: c.id,
-        niceName: c.niceName,
-        provider: c.provider,
-        domainNames: c.domainNames,
-        issuedAt: c.issuedAt,
-        expiresAt: c.expiresAt,
-        fingerprint: c.fingerprint,
-        etag: pem.etag,
-        privateKeyAllowed,
-        endpoints: {
-          json: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=json`,
-          fullchain: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=fullchain`,
-          ...(privateKeyAllowed
-            ? {
-                privkey: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=privkey`,
-                bundle: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=bundle`,
-              }
-            : {}),
-        },
-      };
-    });
+    const items = accessible
+      .map((c) => {
+        const pem = getCertPemMaterial(c);
+        if (!pem) return null;
+        return {
+          id: c.id,
+          niceName: c.niceName,
+          provider: c.provider,
+          domainNames: c.domainNames,
+          issuedAt: c.issuedAt,
+          expiresAt: c.expiresAt,
+          fingerprint: c.fingerprint,
+          etag: pem.etag,
+          privateKeyAllowed,
+          endpoints: {
+            json: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=json`,
+            fullchain: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=fullchain`,
+            ...(privateKeyAllowed
+              ? {
+                  privkey: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=privkey`,
+                  bundle: `/api/v1/cert-export/${encodeURIComponent(c.domainNames[0] || c.id)}?format=bundle`,
+                }
+              : {}),
+          },
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
 
     res.json({
       apiVersion: 'v1',
@@ -2811,21 +2926,24 @@ function buildApp(): express.Express {
         (requestedFilter.length === 0 || certMatchesAllowedDomains(c, requestedFilter))
     );
 
-    const payloadCerts = accessible.map((c) => {
-      const pem = ensureCertPemMaterial(c);
-      return {
-        id: c.id,
-        niceName: c.niceName,
-        provider: c.provider,
-        domainNames: c.domainNames,
-        issuedAt: c.issuedAt,
-        expiresAt: c.expiresAt,
-        fingerprint: c.fingerprint,
-        etag: pem.etag,
-        fullchainPem: pem.fullchainPem,
-        ...(privateKeyAllowed ? { privkeyPem: pem.privkeyPem } : {}),
-      };
-    });
+    const payloadCerts = accessible
+      .map((c) => {
+        const pem = getCertPemMaterial(c);
+        if (!pem) return null;
+        return {
+          id: c.id,
+          niceName: c.niceName,
+          provider: c.provider,
+          domainNames: c.domainNames,
+          issuedAt: c.issuedAt,
+          expiresAt: c.expiresAt,
+          fingerprint: c.fingerprint,
+          etag: pem.etag,
+          fullchainPem: pem.fullchainPem,
+          ...(privateKeyAllowed ? { privkeyPem: pem.privkeyPem } : {}),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
 
     const bundleEtag = `"${sha256Hex(payloadCerts.map((c) => c.etag).join('|'))}"`;
     res.setHeader('ETag', bundleEtag);
@@ -2854,7 +2972,11 @@ function buildApp(): express.Express {
       return;
     }
 
-    const pem = ensureCertPemMaterial(cert);
+    const pem = getCertPemMaterial(cert);
+    if (!pem) {
+      res.status(404).json({ error: 'Für dieses Zertifikat ist noch kein echtes PEM-Material vorhanden.' });
+      return;
+    }
     const privateKeyAllowed = Boolean(state.certApi.allowPrivateKeyExport && token.includePrivateKey);
     const format = String(req.query.format || 'json').trim().toLowerCase();
     const etagHeader = `"${pem.etag}-${format}"`;
@@ -3812,6 +3934,7 @@ function buildApp(): express.Express {
     const fresh = cloneInitialState();
     certPemStore.clear();
     certSyncTokenStore.clear();
+    certDnsTokenStore.clear();
     state = {
       ...fresh,
       users: state.users,
@@ -3935,7 +4058,70 @@ export class ErrorOverlay {}
     }
   });
 
+  let autoRenewTimer: NodeJS.Timeout | null = null;
+  let initialRenewTimer: NodeJS.Timeout | null = null;
+
+  const runAutoRenewalCheck = async () => {
+    if (!isProxyEnabled) return;
+    const nowMs = Date.now();
+    const renewThresholdMs = 30 * 86400_000;
+    for (const cert of state.certificates) {
+      if (cert.provider !== 'letsencrypt' || !cert.autoRenew) continue;
+      if (cert.issuer && cert.issuer.includes('Demo')) continue;
+      if (!certPemStore.has(cert.id)) continue;
+      const expMs = new Date(`${cert.expiresAt}T00:00:00Z`).getTime();
+      if (Number.isNaN(expMs) || expMs - nowMs > renewThresholdMs) continue;
+
+      const challenge: AcmeChallenge = cert.acmeChallenge === 'dns-01' ? 'dns-01' : 'http-01';
+      try {
+        const issued = await issueAcmeCertificate({
+          domains: cert.domainNames,
+          email: cert.acmeEmail || '',
+          challenge,
+          staging: Boolean(cert.acmeStaging),
+          dnsProvider: cert.dnsProvider,
+          dnsToken: certDnsTokenStore.get(cert.id),
+          proxyEngine,
+          persistence,
+        });
+        const fullchainNorm = `${issued.fullchainPem.trim()}\n`;
+        const privkeyNorm = `${issued.privkeyPem.trim()}\n`;
+        cert.issuedAt = issued.issuedAt;
+        cert.expiresAt = issued.expiresAt;
+        cert.fingerprint = issued.fingerprint;
+        cert.issuer = issued.issuer;
+        certPemStore.set(cert.id, {
+          fullchainPem: fullchainNorm,
+          privkeyPem: privkeyNorm,
+          etag: sha256Hex(`${fullchainNorm}\n${cert.expiresAt}`),
+        });
+        appendAudit(
+          'ACME Auto-Renew',
+          '127.0.0.1',
+          `Zertifikat automatisch verlängert (${issued.issuer})`,
+          'Zertifikat',
+          cert.domainNames.join(', ')
+        );
+        await proxyEngine.syncFromState(state, certPemStore);
+      } catch (err) {
+        console.warn(
+          `[FerroProxy] Auto-Renew für ${cert.domainNames.join(', ')} fehlgeschlagen:`,
+          (err as Error).message
+        );
+      }
+    }
+  };
+
+  if (isProxyEnabled) {
+    initialRenewTimer = setTimeout(() => void runAutoRenewalCheck(), 2 * 60 * 1000);
+    initialRenewTimer.unref?.();
+    autoRenewTimer = setInterval(() => void runAutoRenewalCheck(), 12 * 60 * 60 * 1000);
+    autoRenewTimer.unref?.();
+  }
+
   const shutdown = async () => {
+    if (initialRenewTimer) clearTimeout(initialRenewTimer);
+    if (autoRenewTimer) clearInterval(autoRenewTimer);
     await proxyEngine.stop();
     httpServer.close(() => process.exit(0));
   };

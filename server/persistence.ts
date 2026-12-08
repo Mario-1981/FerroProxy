@@ -18,6 +18,7 @@ export interface PersistedAuthData {
   webauthn: Array<[string, unknown[]]>;
   certPems: Array<[string, { fullchainPem: string; privkeyPem: string; etag: string }]>;
   certSyncTokens: Array<[string, string]>;
+  certDnsTokens?: Array<[string, string]>;
 }
 
 export class PersistenceManager {
@@ -144,6 +145,31 @@ export class PersistenceManager {
       fs.writeFileSync(keyTarget, privkeyPem, { encoding: 'utf8', mode: 0o600 });
     } catch (err) {
       console.warn('[FerroProxy] Konnte Zertifikatsdateien nicht schreiben:', (err as Error).message);
+    }
+  }
+
+  public loadSecretFile(dir: 'certs' | 'config', filename: string): string | null {
+    if (!this.active) return null;
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(filename)) return null;
+    try {
+      const target = this.resolveInside(dir, filename);
+      if (!fs.existsSync(target)) return null;
+      return fs.readFileSync(target, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  public saveSecretFile(dir: 'certs' | 'config', filename: string, content: string): void {
+    if (!this.active) return;
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(filename)) return;
+    try {
+      const target = this.resolveInside(dir, filename);
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, target);
+    } catch (err) {
+      console.warn('[FerroProxy] Konnte Schlüsseldatei nicht speichern:', (err as Error).message);
     }
   }
 }

@@ -362,8 +362,21 @@ export class LiveProxyEngine {
   private sniContexts = new Map<string, tls.SecureContext>();
 
   private managedStreams = new Map<string, ManagedStream>();
+  private acmeChallenges = new Map<string, string>();
   private totalProxiedRequests = 0;
   private syncQueue: Promise<void> = Promise.resolve();
+
+  public setAcmeChallenge(token: string, keyAuthorization: string): void {
+    const cleanToken = token.trim();
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(cleanToken)) {
+      throw new Error('Ungültiges ACME-Challenge-Token');
+    }
+    this.acmeChallenges.set(cleanToken, keyAuthorization);
+  }
+
+  public deleteAcmeChallenge(token: string): void {
+    this.acmeChallenges.delete(token.trim());
+  }
 
   constructor(
     initialState: ProxyState,
@@ -950,6 +963,23 @@ export class LiveProxyEngine {
       pathname = new URL(rawUrl, 'http://ferroproxy.local').pathname;
     } catch {
       pathname = rawUrl.split('?')[0] || '/';
+    }
+
+    // 0. Live ACME HTTP-01 Challenge (RFC 8555) — always served first on HTTP & HTTPS before Force-SSL/Auth
+    const acmePrefix = '/.well-known/acme-challenge/';
+    if (pathname.startsWith(acmePrefix)) {
+      const token = pathname.slice(acmePrefix.length);
+      if (/^[A-Za-z0-9_-]{16,128}$/.test(token)) {
+        const keyAuth = this.acmeChallenges.get(token);
+        if (keyAuth !== undefined) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.end(keyAuth);
+          return;
+        }
+      }
     }
 
     // 1. Custom /.well-known/* with security bypass (e.g. ACME HTTP-01)

@@ -349,10 +349,14 @@ export default function App() {
   const handleSaveCertificate = async (cert: CertCreatePayload): Promise<string | null> => {
     const res = await apiRequest('/api/v1/certificates', 'POST', cert);
     if (res.ok) {
-      showToast(`Zertifikat „${cert.niceName}“ hinterlegt`);
+      showToast(
+        cert.provider === 'letsencrypt'
+          ? `Let’s Encrypt Zertifikat für ${cert.domainNames[0]} ausgestellt`
+          : `Zertifikat „${cert.niceName}“ hinterlegt`
+      );
       return null;
     }
-    return res.error || 'Zertifikat konnte nicht gespeichert werden.';
+    return res.error || 'Zertifikat konnte nicht ausgestellt werden.';
   };
 
   const handleDeleteCertificate = async (id: string) => {
@@ -360,9 +364,13 @@ export default function App() {
     if (res.ok) showToast('Zertifikat gelöscht');
   };
 
-  const handleRenewCertificate = async (id: string) => {
+  const handleRenewCertificate = async (id: string): Promise<string | null> => {
     const res = await apiRequest(`/api/v1/certificates/${encodeURIComponent(id)}/renew`, 'POST');
-    if (res.ok) showToast('Zertifikat um 90 Tage verlängert');
+    if (res.ok) {
+      showToast('Let’s Encrypt Zertifikat erfolgreich verlängert');
+      return null;
+    }
+    return res.error || 'Zertifikat konnte nicht verlängert werden.';
   };
 
   const handleSaveCertApiConfig = async (
@@ -717,7 +725,7 @@ export default function App() {
                 hosts={state.proxyHosts}
                 onSave={handleSaveCertificate}
                 onDelete={(id) => void handleDeleteCertificate(id)}
-                onRenew={(id) => void handleRenewCertificate(id)}
+                onRenew={handleRenewCertificate}
                 onSaveCertApiConfig={handleSaveCertApiConfig}
                 onCreateCertApiToken={handleCreateCertApiToken}
                 onToggleCertApiToken={(id) => void handleToggleCertApiToken(id)}

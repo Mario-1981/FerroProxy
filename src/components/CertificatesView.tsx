@@ -19,6 +19,7 @@ import type {
   CertSyncConfig,
   CertSyncSource,
   CertificateProvider,
+  DnsProvider,
   ProxyHost,
   ProxyState,
   TlsCertificate,
@@ -27,6 +28,7 @@ import type {
 export interface CertCreatePayload extends TlsCertificate {
   fullchainPem?: string;
   privkeyPem?: string;
+  dnsToken?: string;
 }
 
 export interface CreateCertTokenPayload {
@@ -57,7 +59,7 @@ interface CertificatesViewProps {
   hosts: ProxyHost[];
   onSave: (cert: CertCreatePayload) => Promise<string | null>;
   onDelete: (id: string) => void;
-  onRenew: (id: string) => void;
+  onRenew: (id: string) => Promise<string | null>;
   onSaveCertApiConfig: (cfg: Pick<CertApiConfig, 'enabled' | 'allowPrivateKeyExport' | 'allowedCidrs'>) => Promise<string | null>;
   onCreateCertApiToken: (
     payload: CreateCertTokenPayload
@@ -128,14 +130,20 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
   const [provider, setProvider] = useState<CertificateProvider>('letsencrypt');
   const [niceName, setNiceName] = useState('');
   const [domainsInput, setDomainsInput] = useState('');
-  const [acmeEmail, setAcmeEmail] = useState('admin@meinedomain.de');
+  const [acmeEmail, setAcmeEmail] = useState('');
   const [acmeChallenge, setAcmeChallenge] = useState<AcmeChallenge>('http-01');
+  const [acmeStaging, setAcmeStaging] = useState(false);
+  const [dnsProvider, setDnsProvider] = useState<DnsProvider>('cloudflare');
+  const [dnsToken, setDnsToken] = useState('');
   const [autoRenew, setAutoRenew] = useState(true);
   const [certPath, setCertPath] = useState('/data/certs/custom/fullchain.pem');
   const [keyPath, setKeyPath] = useState('/data/certs/custom/privkey.pem');
   const [fullchainPem, setFullchainPem] = useState('');
   const [privkeyPem, setPrivkeyPem] = useState('');
+  const [submittingCert, setSubmittingCert] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [renewingId, setRenewingId] = useState<string | null>(null);
+  const [certAlert, setCertAlert] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // --- Tab 2: Zertifikats-API (Export) ---
   const [apiEnabled, setApiEnabled] = useState(certApi.enabled);
@@ -194,15 +202,20 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
     setNiceName('');
     setDomainsInput('');
     setAcmeChallenge('http-01');
+    setAcmeStaging(false);
+    setDnsProvider('cloudflare');
+    setDnsToken('');
     setAutoRenew(defaultProvider === 'letsencrypt');
     setFullchainPem('');
     setPrivkeyPem('');
+    setSubmittingCert(false);
     setError(null);
     setModalOpen(true);
   };
 
   const handleCertSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingCert) return;
     const domainNames = domainsInput
       .split(/[\s,;]+/)
       .map((d) => d.trim().toLowerCase())
@@ -213,6 +226,23 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
       return;
     }
 
+    if (provider === 'letsencrypt') {
+      if (!acmeEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(acmeEmail.trim())) {
+        setError('Bitte eine gültige E-Mail-Adresse für Let’s Encrypt angeben.');
+        return;
+      }
+      if (domainNames.some((d) => d.startsWith('*.')) && acmeChallenge === 'http-01') {
+        setError('Wildcard-Domains (*.domain.de) erfordern DNS-01. Bitte oben DNS-01 wählen.');
+        return;
+      }
+      if (acmeChallenge === 'dns-01' && !dnsToken.trim()) {
+        setError('Für DNS-01 wird das API-Token des gewählten DNS-Anbieters benötigt.');
+        return;
+      }
+    }
+
+    setError(null);
+    setSubmittingCert(true);
     const id = `cert-${Date.now()}`;
     const slug = domainNames[0].replace(/[^a-z0-9.-]/gi, '_');
     const now = new Date();
@@ -232,6 +262,9 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
       domainNames,
       acmeEmail: provider === 'letsencrypt' ? acmeEmail.trim() : undefined,
       acmeChallenge: provider === 'letsencrypt' ? acmeChallenge : undefined,
+      acmeStaging: provider === 'letsencrypt' ? acmeStaging : undefined,
+      dnsProvider: provider === 'letsencrypt' && acmeChallenge === 'dns-01' ? dnsProvider : undefined,
+      dnsToken: provider === 'letsencrypt' && acmeChallenge === 'dns-01' ? dnsToken.trim() : undefined,
       autoRenew: provider === 'letsencrypt' ? autoRenew : false,
       issuedAt,
       expiresAt,
@@ -242,11 +275,29 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
       fullchainPem: provider === 'custom' && fullchainPem.trim() ? fullchainPem.trim() : undefined,
       privkeyPem: provider === 'custom' && privkeyPem.trim() ? privkeyPem.trim() : undefined,
     });
+    setSubmittingCert(false);
     if (errMsg) {
       setError(errMsg);
       return;
     }
+    setCertAlert(null);
     setModalOpen(false);
+  };
+
+  const handleRenewClick = async (cert: TlsCertificate) => {
+    if (renewingId) return;
+    setRenewingId(cert.id);
+    setCertAlert(null);
+    const errMsg = await onRenew(cert.id);
+    setRenewingId(null);
+    if (errMsg) {
+      setCertAlert({ type: 'err', text: errMsg });
+    } else {
+      setCertAlert({
+        type: 'ok',
+        text: `Let’s Encrypt Zertifikat für ${cert.domainNames.join(', ')} erfolgreich erneuert und live geladen.`,
+      });
+    }
   };
 
   // --- Handlers: Tab 2 ---
@@ -520,11 +571,29 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
       {activeTab === 'certs' && (
         <>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Zertifikate werden dynamisch über Rustls SNI (
-            <code className="font-mono text-xs">ResolvesServerCert</code>) ohne Neustart nachgeladen
-            und können über die <strong className="font-medium text-slate-800 dark:text-slate-200">Zertifikats-API</strong> an
-            andere Tools oder weitere FerroProxy-Instanzen verteilt werden.
+            Echte <strong className="font-medium text-slate-800 dark:text-slate-200">Let’s Encrypt ACME v2</strong>-Zertifikate
+            (HTTP-01 über Port 80 oder DNS-01 via Cloudflare, Hetzner DNS &amp; DuckDNS) sowie eigene PEMs werden
+            sofort per Live-TLS-SNI ohne Neustart aktiv und alle 12 Stunden automatisch geprüft.
           </p>
+
+          {certAlert && (
+            <div
+              className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                certAlert.type === 'ok'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+              }`}
+            >
+              <span>{certAlert.text}</span>
+              <button
+                type="button"
+                onClick={() => setCertAlert(null)}
+                className="p-0.5 opacity-70 hover:opacity-100 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             {certificates.length === 0 ? (
@@ -558,6 +627,7 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                     {certificates.map((cert) => {
                       const days = daysUntil(cert.expiresAt);
                       const usageCount = hosts.filter((h) => h.certificateId === cert.id).length;
+                      const isRenewing = renewingId === cert.id;
                       const daysColor =
                         days <= 14
                           ? 'text-red-700 dark:text-red-400'
@@ -578,16 +648,31 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                               {cert.domainNames.join(', ')}
                             </div>
                           </td>
-                          <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                            {cert.provider === 'letsencrypt' ? (
-                              `Let’s Encrypt · ${cert.acmeChallenge?.toUpperCase() ?? 'HTTP-01'}`
-                            ) : cert.provider === 'synced' ? (
-                              <span className="inline-flex items-center gap-1.5 text-sky-700 dark:text-sky-400 font-medium">
-                                <Link2 className="w-3.5 h-3.5" />
-                                FerroProxy-Sync{cert.syncedFromName ? ` · ${cert.syncedFromName}` : ''}
-                              </span>
-                            ) : (
-                              'Eigenes PEM'
+                          <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400">
+                            <div className="whitespace-nowrap">
+                              {cert.provider === 'letsencrypt' ? (
+                                <>
+                                  Let’s Encrypt · {cert.acmeChallenge?.toUpperCase() ?? 'HTTP-01'}
+                                  {cert.dnsProvider ? ` (${cert.dnsProvider})` : ''}
+                                  {cert.acmeStaging && (
+                                    <span className="ml-1.5 font-mono text-[11px] text-amber-700 dark:text-amber-400">
+                                      [Staging]
+                                    </span>
+                                  )}
+                                </>
+                              ) : cert.provider === 'synced' ? (
+                                <span className="inline-flex items-center gap-1.5 text-sky-700 dark:text-sky-400 font-medium">
+                                  <Link2 className="w-3.5 h-3.5" />
+                                  FerroProxy-Sync{cert.syncedFromName ? ` · ${cert.syncedFromName}` : ''}
+                                </span>
+                              ) : (
+                                'Eigenes PEM'
+                              )}
+                            </div>
+                            {cert.issuer && (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[260px]">
+                                {cert.issuer}
+                              </div>
                             )}
                           </td>
                           <td className="py-3.5 px-4 font-mono text-xs text-slate-500 dark:text-slate-400">
@@ -608,12 +693,14 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                             <div className="inline-flex items-center gap-1">
                               {cert.provider === 'letsencrypt' && (
                                 <button
-                                  onClick={() => onRenew(cert.id)}
-                                  title="Jetzt verlängern (+90 Tage)"
+                                  type="button"
+                                  disabled={renewingId !== null}
+                                  onClick={() => void handleRenewClick(cert)}
+                                  title="Über Let’s Encrypt neu anfordern / verlängern"
                                   aria-label="Zertifikat verlängern"
-                                  className="p-2 text-slate-500 hover:text-orange-700 dark:hover:text-orange-400 hover:bg-orange-50 dark:hover:bg-orange-950/40 rounded-md"
+                                  className="p-2 text-slate-500 hover:text-orange-700 dark:hover:text-orange-400 hover:bg-orange-50 dark:hover:bg-orange-950/40 disabled:opacity-50 rounded-md"
                                 >
-                                  <RefreshCw className="w-4 h-4" />
+                                  <RefreshCw className={`w-4 h-4 ${isRenewing ? 'animate-spin text-orange-600' : ''}`} />
                                 </button>
                               )}
                               <button
@@ -1181,12 +1268,14 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <label className="block">
                       <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                        ACME E-Mail
+                        ACME E-Mail (Pflicht)
                       </span>
                       <input
                         type="email"
+                        required
                         value={acmeEmail}
                         onChange={(e) => setAcmeEmail(e.target.value)}
+                        placeholder="admin@deinedomain.de"
                         className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                       />
                     </label>
@@ -1199,20 +1288,71 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                         onChange={(e) => setAcmeChallenge(e.target.value as AcmeChallenge)}
                         className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                       >
-                        <option value="http-01">HTTP-01 (/.well-known)</option>
-                        <option value="dns-01">DNS-01 (Wildcards)</option>
+                        <option value="http-01">HTTP-01 (Port 80)</option>
+                        <option value="dns-01">DNS-01 (Wildcards / ohne Port 80)</option>
                       </select>
                     </label>
                   </div>
-                  <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={autoRenew}
-                      onChange={(e) => setAutoRenew(e.target.checked)}
-                      className="rounded border-slate-300 text-orange-700 focus:ring-orange-600"
-                    />
-                    Automatische Verlängerung 30 Tage vor Ablauf aktivieren
-                  </label>
+
+                  {acmeChallenge === 'http-01' ? (
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                      Für <strong className="text-slate-800 dark:text-slate-200">HTTP-01</strong> muss deine
+                      Domain per DNS auf diesen Server zeigen und Port 80 von außen auf FerroProxy erreichbar sein.
+                      Die Challenge unter <code className="font-mono">/.well-known/acme-challenge/</code> wird
+                      automatisch ausgeliefert.
+                    </div>
+                  ) : (
+                    <div className="space-y-3 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                      <label className="block">
+                        <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                          DNS-Anbieter
+                        </span>
+                        <select
+                          value={dnsProvider}
+                          onChange={(e) => setDnsProvider(e.target.value as DnsProvider)}
+                          className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        >
+                          <option value="cloudflare">Cloudflare (API-Token: Zone:Read + DNS:Edit)</option>
+                          <option value="hetzner">Hetzner DNS (Auth-API-Token)</option>
+                          <option value="duckdns">DuckDNS (Account-Token)</option>
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                          DNS API-Token
+                        </span>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={dnsToken}
+                          onChange={(e) => setDnsToken(e.target.value)}
+                          placeholder="API-Token eingeben (wird nur serverseitig gespeichert)"
+                          className="w-full px-3.5 py-2 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  <div className="space-y-2 pt-1">
+                    <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoRenew}
+                        onChange={(e) => setAutoRenew(e.target.checked)}
+                        className="rounded border-slate-300 text-orange-700 focus:ring-orange-600"
+                      />
+                      Automatische Verlängerung 30 Tage vor Ablauf aktivieren
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={acmeStaging}
+                        onChange={(e) => setAcmeStaging(e.target.checked)}
+                        className="rounded border-slate-300 text-orange-700 focus:ring-orange-600"
+                      />
+                      Let’s Encrypt Staging (Test-Zertifikat ohne Rate-Limit — Browser zeigt Warnung)
+                    </label>
+                  </div>
                 </>
               ) : (
                 <div className="space-y-3">
@@ -1240,7 +1380,7 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                   </label>
                   <label className="block">
                     <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Fullchain PEM Inhalt (optional — direkt für Zertifikats-API verfügbar)
+                      Fullchain PEM Inhalt (oder gültiger Pfad unter /data/certs)
                     </span>
                     <textarea
                       rows={3}
@@ -1252,7 +1392,7 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                   </label>
                   <label className="block">
                     <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      Private Key PEM Inhalt (optional)
+                      Private Key PEM Inhalt
                     </span>
                     <textarea
                       rows={3}
@@ -1268,16 +1408,25 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
             <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-3 bg-slate-50/60 dark:bg-slate-900 shrink-0">
               <button
                 type="button"
+                disabled={submittingCert}
                 onClick={() => setModalOpen(false)}
-                className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300"
+                className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 disabled:opacity-50"
               >
                 Abbrechen
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 rounded-lg"
+                disabled={submittingCert}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-60 rounded-lg"
               >
-                Zertifikat speichern
+                {submittingCert && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                {submittingCert
+                  ? provider === 'letsencrypt'
+                    ? 'Validiere bei Let’s Encrypt…'
+                    : 'Prüfe & speichere…'
+                  : provider === 'letsencrypt'
+                    ? 'Bei Let’s Encrypt anfordern'
+                    : 'Zertifikat speichern'}
               </button>
             </div>
           </form>

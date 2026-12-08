@@ -36,7 +36,7 @@ RUN apk add --no-cache nodejs npm
 
 WORKDIR /prod
 RUN printf '{"name":"ferroproxy-runtime","private":true,"type":"module"}\n' > package.json \
- && npm install --omit=dev --no-audit --no-fund express@^4.21.2 qrcode@^1.5.4 dotenv@^17.2.3
+ && npm install --omit=dev --no-audit --no-fund express@^4.21.2 qrcode@^1.5.4 dotenv@^17.2.3 acme-client@^5.4.0
 
 # --- Stage 3: Gehärtetes All-in-One Alpine 3.24 Laufzeit-Image ---
 FROM alpine:3.24 AS runtime

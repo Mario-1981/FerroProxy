@@ -35,8 +35,9 @@
 - **Installierbare Web-App (PWA):** Vollständig für **iPhone, iPad und Android** eingerichtet (Web App Manifest, Apple-Touch- & Maskable-Icons, Service Worker, In-App-Installationsdialog und Offline-Erkennung).
 - **Interaktiver Routing-Tester:** Simuliert eingehende Anfragen Schritt für Schritt durch TLS/SNI, `.well-known`, IP-/GeoIP-/CrowdSec-Regeln, Zugriffslisten, PoW und Fallback-Routing.
 
-### TLS, Zertifikats-API & Cluster-Sync
-- **Dynamisches TLS / SNI:** Verwaltung von Let's Encrypt- und eigenen Zertifikaten inkl. Wildcard-Unterstützung.
+### TLS, Let’s Encrypt (ACME v2) & Cluster-Sync
+- **Echte Let’s Encrypt Zertifikate (ACME v2 / RFC 8555):** Automatische Ausstellung und Verlängerung (30 Tage vor Ablauf) über **HTTP-01** (`/.well-known/acme-challenge/` auf Port 80, noch vor Force-SSL) oder **DNS-01** inkl. Wildcards (`*.domain.de`) für **Cloudflare**, **Hetzner DNS** und **DuckDNS** sowie optionalem Staging-Testmodus.
+- **Dynamisches TLS / SNI & eigene PEMs:** Ausgestellte und eigene Zertifikate werden ohne Container-Neustart sofort im Live-HTTPS-Proxy aktiv.
 - **Zertifikats-Verteilungs-API:** Externe Dienste (z. B. Mailserver, Proxmox, HAProxy, Home Assistant) können `fullchain.pem`, `privkey.pem` oder gebündelte PEM-/JSON-Formate sicher per API-Token abrufen — eingeschränkt nach erlaubten Domains, Rechten und Client-IPs/CIDRs.
 - **FerroProxy-zu-FerroProxy Sync:** Sekundäre FerroProxy-Instanzen synchronisieren Zertifikate automatisch von einer primären FerroProxy-Instanz, ohne eigene ACME-Challenges ausführen zu müssen.
 

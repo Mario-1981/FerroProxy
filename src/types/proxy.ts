@@ -168,6 +168,7 @@ export interface StreamRule {
 
 export type CertificateProvider = 'letsencrypt' | 'custom' | 'synced';
 export type AcmeChallenge = 'http-01' | 'dns-01';
+export type DnsProvider = 'cloudflare' | 'hetzner' | 'duckdns';
 
 export interface TlsCertificate {
   id: string;
@@ -176,6 +177,10 @@ export interface TlsCertificate {
   domainNames: string[];
   acmeEmail?: string;
   acmeChallenge?: AcmeChallenge;
+  acmeStaging?: boolean;
+  dnsProvider?: DnsProvider;
+  hasDnsToken?: boolean;
+  issuer?: string;
   autoRenew: boolean;
   issuedAt: string;
   expiresAt: string;
