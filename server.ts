@@ -85,8 +85,12 @@ interface AuthedRequest extends Request {
   authTokenJti?: string;
   authTokenExp?: number;
   authTokenPurpose?: 'session' | '2fa_setup_only';
+  authRawToken?: string;
   clientIpNormalized?: string;
 }
+
+const ADMIN_SESSION_COOKIE = '__fp_admin_session';
+const REMEMBER_ME_TTL_HOURS = 24 * 30; // 30 Tage bei "Angemeldet bleiben"
 
 function cloneInitialState(): ProxyState {
   return structuredClone(INITIAL_PROXY_STATE);
@@ -607,6 +611,69 @@ function signToken(
 
 function signSessionToken(user: AdminUser, ttlHours: number): string {
   return signToken(user, Math.max(1, ttlHours) * 3600, 'session');
+}
+
+function resolveSessionTtlHours(rememberMe: boolean | undefined): number {
+  const base = Math.max(1, Number(state.adminSecurity.sessionTtlHours) || 12);
+  return rememberMe ? Math.max(base, REMEMBER_ME_TTL_HOURS) : base;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const xfp = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (xfp === 'https') return true;
+  const origin = String(req.headers.origin || '').toLowerCase();
+  return origin.startsWith('https://');
+}
+
+function setAdminSessionCookie(req: Request, res: Response, token: string, ttlSeconds: number): void {
+  const maxAge = Math.max(60, Math.floor(ttlSeconds));
+  const attrs = isHttpsRequest(req)
+    ? `Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax`;
+  res.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE}=${token}; ${attrs}`);
+}
+
+function clearAdminSessionCookie(req: Request, res: Response): void {
+  const attrs = isHttpsRequest(req)
+    ? 'Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax';
+  res.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE}=; ${attrs}`);
+}
+
+function extractAdminSessionCookie(req: Request): string {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === ADMIN_SESSION_COOKIE) {
+      return part.slice(idx + 1).trim();
+    }
+  }
+  return '';
+}
+
+function isValidCookieMutationOrigin(req: Request): boolean {
+  if (String(req.headers['x-requested-with'] || '') === 'FerroProxy') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
 }
 
 function signPending2faToken(user: AdminUser): string {
@@ -1282,14 +1349,28 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
   }
 
   const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const cookieToken = bearerToken ? '' : extractAdminSessionCookie(req);
+  const token = bearerToken || cookieToken;
+  const authenticatedViaCookie = !bearerToken && Boolean(cookieToken);
+
   if (!token) {
-    res.status(401).json({ error: 'Anmeldung erforderlich (Bearer Token fehlt).' });
+    res.status(401).json({ error: 'Anmeldung erforderlich.' });
+    return;
+  }
+
+  if (
+    authenticatedViaCookie &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+    !isValidCookieMutationOrigin(req)
+  ) {
+    res.status(403).json({ error: 'Ungültige Anfragequelle (CSRF-Schutz).' });
     return;
   }
 
   const payload = verifyToken(token, ['session', '2fa_setup_only']);
   if (!payload) {
+    if (authenticatedViaCookie) clearAdminSessionCookie(req, res);
     res.status(401).json({ error: 'Sitzung ungültig oder abgelaufen. Bitte erneut anmelden.' });
     return;
   }
@@ -1302,6 +1383,7 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
   }
 
   if (!user || !user.enabled) {
+    if (authenticatedViaCookie) clearAdminSessionCookie(req, res);
     res.status(403).json({ error: 'Admin-Konto ist deaktiviert oder existiert nicht mehr.' });
     return;
   }
@@ -1331,6 +1413,7 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
   req.authTokenJti = payload.jti;
   req.authTokenExp = payload.exp;
   req.authTokenPurpose = payload.purpose as 'session' | '2fa_setup_only';
+  req.authRawToken = token;
   next();
 }
 
@@ -1610,11 +1693,12 @@ function buildApp(): express.Express {
       return;
     }
 
-    const { name, email, password, allowedIps } = req.body as {
+    const { name, email, password, allowedIps, rememberMe } = req.body as {
       name?: string;
       email?: string;
       password?: string;
       allowedIps?: string[];
+      rememberMe?: boolean;
     };
 
     const cleanName = (name || '').trim();
@@ -1658,7 +1742,9 @@ function buildApp(): express.Express {
 
     appendAudit(newAdmin.email, clientIp, 'Erstes Admin-Konto eingerichtet', 'Benutzer', newAdmin.email);
 
-    const token = signSessionToken(newAdmin, state.adminSecurity.sessionTtlHours);
+    const ttlHours = resolveSessionTtlHours(rememberMe !== false);
+    const token = signSessionToken(newAdmin, ttlHours);
+    setAdminSessionCookie(req, res, token, ttlHours * 3600);
     res.status(201).json({
       token,
       user: newAdmin,
@@ -1688,7 +1774,11 @@ function buildApp(): express.Express {
       return;
     }
 
-    const { email, password } = req.body as { email?: string; password?: string };
+    const { email, password, rememberMe } = req.body as {
+      email?: string;
+      password?: string;
+      rememberMe?: boolean;
+    };
     const cleanEmail = (email || '').trim().toLowerCase();
     const cleanPassword = typeof password === 'string' ? password : '';
 
@@ -1746,9 +1836,11 @@ function buildApp(): express.Express {
         'Sicherheit',
         authenticatedUser.email
       );
+      const ttlHours = resolveSessionTtlHours(rememberMe !== false);
       const token = requires2faSetup
         ? sign2faSetupOnlyToken(authenticatedUser)
-        : signSessionToken(authenticatedUser, state.adminSecurity.sessionTtlHours);
+        : signSessionToken(authenticatedUser, ttlHours);
+      setAdminSessionCookie(req, res, token, requires2faSetup ? 1800 : ttlHours * 3600);
       res.json({
         token,
         user: { ...authenticatedUser, ...getUser2faMeta(authenticatedUser.id) },
@@ -1810,7 +1902,11 @@ function buildApp(): express.Express {
       return;
     }
 
-    const { challengeToken, code } = req.body as { challengeToken?: string; code?: string };
+    const { challengeToken, code, rememberMe } = req.body as {
+      challengeToken?: string;
+      code?: string;
+      rememberMe?: boolean;
+    };
     const pending = challengeToken ? verifyToken(challengeToken, '2fa_pending') : null;
     if (!pending) {
       res.status(401).json({ error: '2FA-Anmeldeanfrage ungültig oder abgelaufen. Bitte erneut anmelden.' });
@@ -1866,7 +1962,9 @@ function buildApp(): express.Express {
       user.email
     );
 
-    const token = signSessionToken(user, state.adminSecurity.sessionTtlHours);
+    const ttlHours = resolveSessionTtlHours(rememberMe !== false);
+    const token = signSessionToken(user, ttlHours);
+    setAdminSessionCookie(req, res, token, ttlHours * 3600);
     res.json({
       token,
       user: { ...user, lastLoginAt: nowStamp(), ...getUser2faMeta(user.id) },
@@ -1895,8 +1993,9 @@ function buildApp(): express.Express {
       return;
     }
 
-    const { challengeToken, credential } = req.body as {
+    const { challengeToken, credential, rememberMe } = req.body as {
       challengeToken?: string;
+      rememberMe?: boolean;
       credential?: {
         id?: string;
         rawId?: string;
@@ -1975,7 +2074,9 @@ function buildApp(): express.Express {
       user.email
     );
 
-    const token = signSessionToken(user, state.adminSecurity.sessionTtlHours);
+    const ttlHours = resolveSessionTtlHours(rememberMe !== false);
+    const token = signSessionToken(user, ttlHours);
+    setAdminSessionCookie(req, res, token, ttlHours * 3600);
     res.json({
       token,
       user: { ...user, lastLoginAt: nowStamp(), ...getUser2faMeta(user.id) },
@@ -2043,10 +2144,14 @@ function buildApp(): express.Express {
       user.email
     );
 
+    const upgradedTtlHours = resolveSessionTtlHours(true);
     const upgradedToken =
       req.authTokenPurpose === '2fa_setup_only'
-        ? signSessionToken(user, state.adminSecurity.sessionTtlHours)
+        ? signSessionToken(user, upgradedTtlHours)
         : undefined;
+    if (upgradedToken) {
+      setAdminSessionCookie(req, res, upgradedToken, upgradedTtlHours * 3600);
+    }
 
     res.json({
       backupCodes,
@@ -2224,10 +2329,14 @@ function buildApp(): express.Express {
           user.email
         );
 
+        const upgradedTtlHours = resolveSessionTtlHours(true);
         const upgradedToken =
           req.authTokenPurpose === '2fa_setup_only'
-            ? signSessionToken(user, state.adminSecurity.sessionTtlHours)
+            ? signSessionToken(user, upgradedTtlHours)
             : undefined;
+        if (upgradedToken) {
+          setAdminSessionCookie(req, res, upgradedToken, upgradedTtlHours * 3600);
+        }
 
         res.status(201).json({
           key: newKey,
@@ -2282,6 +2391,7 @@ function buildApp(): express.Express {
     if (req.authTokenJti) {
       revokedTokens.set(req.authTokenJti, req.authTokenExp ?? nowSec + 43200);
     }
+    clearAdminSessionCookie(req, res);
     if (req.authUser) {
       appendAudit(req.authUser.email, req.clientIpNormalized || '127.0.0.1', 'Abgemeldet', 'Sicherheit', req.authUser.email);
     }
@@ -2293,7 +2403,9 @@ function buildApp(): express.Express {
     const twoFaBypassed = is2faEmergencyDisabledFor(freshUser.email);
     const requires2faSetup =
       Boolean(state.adminSecurity.require2fa) && !userHas2faEnrolled(freshUser.id) && !twoFaBypassed;
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
+      token: req.authRawToken,
       user: freshUser,
       clientIp: req.clientIpNormalized,
       twoFaEmergencyDisabled: twoFaBypassed,

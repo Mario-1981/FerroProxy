@@ -49,6 +49,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [allowedIpsInput, setAllowedIpsInput] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,16 +82,21 @@ export const LoginView: React.FC<LoginViewProps> = ({
             name: name.trim(),
             email: email.trim(),
             password,
+            rememberMe,
             allowedIps: allowedIpsInput
               .split(/[\s,;]+/)
               .map((s) => s.trim())
               .filter(Boolean),
           }
-        : { email: email.trim(), password };
+        : { email: email.trim(), password, rememberMe };
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FerroProxy',
+        },
         body: JSON.stringify(body),
       });
       const data = (await res.json()) as {
@@ -153,10 +159,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
     try {
       const res = await fetch('/api/v1/auth/2fa/verify-totp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FerroProxy',
+        },
         body: JSON.stringify({
           challengeToken: pending2fa.challengeToken,
           code: totpCode.trim(),
+          rememberMe,
         }),
       });
       const data = (await res.json()) as {
@@ -191,10 +202,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
       const assertion = await authenticateSecurityKey(pending2fa.webauthnOptions);
       const res = await fetch('/api/v1/auth/2fa/verify-webauthn', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FerroProxy',
+        },
         body: JSON.stringify({
           challengeToken: pending2fa.challengeToken,
           credential: assertion,
+          rememberMe,
         }),
       });
       const data = (await res.json()) as {
@@ -547,6 +563,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   </label>
                 </>
               )}
+
+              <label className="flex items-center gap-2.5 cursor-pointer select-none pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-orange-700"
+                />
+                <span className="text-xs text-slate-600 dark:text-slate-300">
+                  Angemeldet bleiben (30 Tage per sicherem Sitzungs-Cookie)
+                </span>
+              </label>
 
               <button
                 type="submit"

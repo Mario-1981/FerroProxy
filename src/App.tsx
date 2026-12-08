@@ -120,10 +120,63 @@ export default function App() {
     }
   }, [darkMode]);
 
-  const fetchAuthStatus = useCallback(async () => {
+  const fetchProxyStatus = useCallback(async (tokenOverride?: string | null) => {
+    const activeToken = tokenOverride ?? authToken;
+    if (!activeToken) return;
+    try {
+      const res = await fetch('/api/v1/proxy/status', {
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${activeToken}`,
+          'X-Requested-With': 'FerroProxy',
+        },
+      });
+      if (res.ok) {
+        const status = (await res.json()) as ProxyRuntimeStatus;
+        setProxyStatus(status);
+      }
+    } catch {
+      // Ignored — handled via offline banner
+    }
+  }, [authToken]);
+
+  const fetchAuthStatus = useCallback(async (tryRestoreSession = true) => {
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/v1/auth/status');
+      if (tryRestoreSession) {
+        const meRes = await fetch('/api/v1/auth/me', {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'FerroProxy' },
+        });
+        if (meRes.ok) {
+          const meData = (await meRes.json()) as {
+            token?: string;
+            user?: AdminUser;
+            clientIp?: string;
+            twoFaEmergencyDisabled?: boolean;
+            requires2faSetup?: boolean;
+            state?: ProxyState;
+          };
+          if (meData.token && meData.user && meData.state) {
+            setAuthToken(meData.token);
+            setCurrentUser(meData.user);
+            setClientIp(meData.clientIp || '127.0.0.1');
+            setTwoFaEmergencyDisabled(Boolean(meData.twoFaEmergencyDisabled));
+            setRequires2faSetup(Boolean(meData.requires2faSetup));
+            setState(meData.state);
+            setNeedsBootstrap(false);
+            if (meData.requires2faSetup || meData.twoFaEmergencyDisabled) {
+              setActiveSection('users');
+            }
+            if (!meData.requires2faSetup) {
+              void fetchProxyStatus(meData.token);
+            }
+            return;
+          }
+        }
+      }
+
+      const res = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
       if (res.ok) {
         const data = (await res.json()) as {
           needsBootstrap: boolean;
@@ -139,27 +192,13 @@ export default function App() {
     } finally {
       setAuthLoading(false);
     }
-  }, []);
-
-  const fetchProxyStatus = useCallback(async (tokenOverride?: string | null) => {
-    const activeToken = tokenOverride ?? authToken;
-    if (!activeToken) return;
-    try {
-      const res = await fetch('/api/v1/proxy/status', {
-        headers: { Authorization: `Bearer ${activeToken}` },
-      });
-      if (res.ok) {
-        const status = (await res.json()) as ProxyRuntimeStatus;
-        setProxyStatus(status);
-      }
-    } catch {
-      // Ignored — handled via offline banner
-    }
-  }, [authToken]);
+  }, [fetchProxyStatus]);
 
   useEffect(() => {
-    void fetchAuthStatus();
-  }, [fetchAuthStatus]);
+    void fetchAuthStatus(true);
+    // Run only once on initial mount to restore persisted HttpOnly cookie session
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -177,8 +216,10 @@ export default function App() {
     try {
       const res = await fetch(url, {
         method,
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${authToken}`,
+          'X-Requested-With': 'FerroProxy',
           ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -187,7 +228,7 @@ export default function App() {
         setAuthToken(null);
         setCurrentUser(null);
         setState(null);
-        void fetchAuthStatus();
+        void fetchAuthStatus(false);
         return { ok: false, error: 'Sitzung abgelaufen. Bitte erneut anmelden.' };
       }
       const json = (await res.json().catch(() => ({}))) as ProxyState & { error?: string };
@@ -242,7 +283,11 @@ export default function App() {
     if (authToken) {
       await fetch('/api/v1/auth/logout', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'X-Requested-With': 'FerroProxy',
+        },
       }).catch(() => {});
     }
     setAuthToken(null);
@@ -251,7 +296,7 @@ export default function App() {
     setRequires2faSetup(false);
     setState(null);
     setProxyStatus(null);
-    void fetchAuthStatus();
+    void fetchAuthStatus(false);
   };
 
   if (authLoading) {
