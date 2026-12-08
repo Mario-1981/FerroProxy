@@ -32,8 +32,15 @@ if [ "$(id -u)" -eq 0 ]; then
     echo "[WARNUNG] Konnte Besitzer von ${DATA_DIR} nicht auf ${PUID_VAL}:${PGID_VAL} setzen (CAP_CHOWN fehlt evtl.)." >&2
   fi
 
-  echo "[FerroProxy] All-in-One Container (Alpine 3.24) startet als UID ${PUID_VAL}:${PGID_VAL} auf Port :${PORT_NUM} (TZ=${TZ:-UTC})"
-  exec su-exec "${PUID_VAL}:${PGID_VAL}" "$@"
+  if su-exec "${PUID_VAL}:${PGID_VAL}" true 2>/dev/null; then
+    echo "[FerroProxy] All-in-One Container (Alpine 3.24) startet als UID ${PUID_VAL}:${PGID_VAL} auf Port :${PORT_NUM} (TZ=${TZ:-UTC})"
+    exec su-exec "${PUID_VAL}:${PGID_VAL}" "$@"
+  else
+    echo "[WARNUNG] Konnte nicht zu UID ${PUID_VAL}:${PGID_VAL} wechseln (CAP_SETUID/CAP_SETGID fehlen wegen cap_drop: ALL)." >&2
+    echo "[WARNUNG] Bitte in docker-compose.yml entweder cap_drop entfernen oder CHOWN, SETUID, SETGID, DAC_OVERRIDE unter cap_add ergänzen." >&2
+    echo "[FerroProxy] All-in-One Container (Alpine 3.24) startet direkt auf Port :${PORT_NUM} (TZ=${TZ:-UTC})"
+    exec "$@"
+  fi
 else
   if [ -w "$DATA_DIR" ] 2>/dev/null; then
     mkdir -p \
