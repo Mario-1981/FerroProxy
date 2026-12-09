@@ -3,11 +3,16 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
-if ('serviceWorker' in navigator) {
+if (window.isSecureContext && 'serviceWorker' in navigator) {
   registerSW({
     immediate: true,
     onRegisterError(err) {
-      console.warn('[FerroProxy PWA] Service-Worker-Registrierung übersprungen:', err);
+      const name = err instanceof Error ? err.name : '';
+      const message = err instanceof Error ? err.message : String(err ?? '');
+      if (name === 'SecurityError' || /insecure|secure context|private/i.test(message)) {
+        return;
+      }
+      console.warn('[FerroProxy PWA] Service-Worker-Registrierung fehlgeschlagen:', err);
     },
   });
 }
