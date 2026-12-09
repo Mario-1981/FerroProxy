@@ -206,14 +206,16 @@ function verifyJwtWithJwk(
 
 export class SsoService {
   private readonly sessionSecret: Buffer;
+  private readonly resolveOidcClientSecret?: (aclId: string) => string | null;
   private discoveryCache = new Map<string, OidcDiscoveryDoc>();
   private jwksCache = new Map<string, { keys: JwkEntry[]; fetchedAt: number }>();
   private pendingFlows = new Map<string, PendingOidcFlow>();
 
-  constructor(secretSeed?: string) {
+  constructor(secretSeed?: string, resolveOidcClientSecret?: (aclId: string) => string | null) {
     this.sessionSecret = secretSeed
       ? crypto.createHash('sha256').update(`ferroproxy-sso:${secretSeed}`).digest()
       : crypto.randomBytes(32);
+    this.resolveOidcClientSecret = resolveOidcClientSecret;
   }
 
   private sign(data: string): string {
@@ -645,9 +647,11 @@ export class SsoService {
 
     try {
       const discovery = await this.getDiscovery(params.sso.issuerUrl!);
+      const storedSecret = this.resolveOidcClientSecret?.(params.acl.id)?.trim() || '';
       const secretEnv = (params.sso.clientSecretEnv || '').trim();
-      const clientSecret =
+      const envSecret =
         /^[A-Z][A-Z0-9_]*$/.test(secretEnv) && process.env[secretEnv] ? process.env[secretEnv]!.trim() : '';
+      const clientSecret = storedSecret || envSecret;
 
       const form = new URLSearchParams({
         grant_type: 'authorization_code',

@@ -293,6 +293,10 @@ export interface AccessSsoConfig {
   issuerUrl?: string;
   clientId?: string;
   clientSecretEnv?: string;
+  hasStoredClientSecret?: boolean;
+  /** Nur beim Speichern übertragen — wird serverseitig AES-256-GCM verschlüsselt und nie zurückgegeben */
+  clientSecret?: string;
+  clearClientSecret?: boolean;
   scopes?: string[];
   callbackPath?: string;
   allowedUsers: string[];

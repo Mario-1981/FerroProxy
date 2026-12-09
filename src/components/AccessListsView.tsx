@@ -74,7 +74,6 @@ const createOidcPreset = (preset: 'keycloak' | 'authentik' | 'custom'): AccessSs
       signInUrl: '',
       issuerUrl: 'https://auth.meinedomain.de/application/o/ferroproxy/',
       clientId: 'ferroproxy',
-      clientSecretEnv: 'FERROPROXY_OIDC_SECRET',
       scopes: ['openid', 'profile', 'email'],
       callbackPath: '/_ferroproxy/oidc/callback',
       copyHeaders: ['Remote-User', 'Remote-Email', 'Remote-Groups'],
@@ -89,7 +88,6 @@ const createOidcPreset = (preset: 'keycloak' | 'authentik' | 'custom'): AccessSs
       signInUrl: '',
       issuerUrl: 'https://login.microsoftonline.com/<tenant-id>/v2.0',
       clientId: 'ferroproxy-app-id',
-      clientSecretEnv: 'FERROPROXY_ENTRA_SECRET',
       scopes: ['openid', 'profile', 'email'],
       callbackPath: '/_ferroproxy/oidc/callback',
       copyHeaders: ['Remote-User', 'Remote-Email', 'Remote-Groups'],
@@ -103,7 +101,6 @@ const createOidcPreset = (preset: 'keycloak' | 'authentik' | 'custom'): AccessSs
     signInUrl: '',
     issuerUrl: 'https://sso.meinedomain.de/realms/master',
     clientId: 'ferroproxy',
-    clientSecretEnv: 'FERROPROXY_OIDC_SECRET',
     scopes: ['openid', 'profile', 'email', 'groups'],
     callbackPath: '/_ferroproxy/oidc/callback',
     copyHeaders: ['Remote-User', 'Remote-Email', 'Remote-Groups'],
@@ -148,6 +145,8 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
   onDelete,
 }) => {
   const [editing, setEditing] = useState<AccessList | null>(null);
+  const [oidcSecretDraft, setOidcSecretDraft] = useState('');
+  const [clearStoredOidcSecret, setClearStoredOidcSecret] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const openEditor = (acl?: AccessList) => {
@@ -173,6 +172,8 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
           }
         : emptyAccessList()
     );
+    setOidcSecretDraft('');
+    setClearStoredOidcSecret(false);
     setError(null);
   };
 
@@ -249,7 +250,7 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
       }
       if (sso.clientSecretEnv && !ENV_VAR_RE.test(sso.clientSecretEnv.trim())) {
         setError(
-          'Client-Secret muss als Name einer Umgebungsvariable angegeben werden (z. B. FERROPROXY_OIDC_SECRET), nicht als Klartext-Geheimnis.'
+          'Die optionale Fallback-Umgebungsvariable darf nur Großbuchstaben, Ziffern und Unterstriche enthalten (z. B. FERROPROXY_OIDC_SECRET).'
         );
         return;
       }
@@ -274,6 +275,14 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
               issuerUrl: editing.sso.issuerUrl?.trim() || undefined,
               clientId: editing.sso.clientId?.trim() || undefined,
               clientSecretEnv: editing.sso.clientSecretEnv?.trim() || undefined,
+              clientSecret:
+                editing.authMode === 'oidc' && oidcSecretDraft.trim()
+                  ? oidcSecretDraft.trim()
+                  : undefined,
+              clearClientSecret:
+                editing.authMode === 'oidc' && clearStoredOidcSecret && !oidcSecretDraft.trim()
+                  ? true
+                  : undefined,
               callbackPath: editing.sso.callbackPath?.trim() || undefined,
               copyHeaders: editing.sso.copyHeaders.map((h) => h.trim()).filter(Boolean),
               allowedUsers: editing.sso.allowedUsers.map((u) => u.trim()).filter(Boolean),
@@ -291,6 +300,8 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
           : [],
       sso: sanitizedSso,
     });
+    setOidcSecretDraft('');
+    setClearStoredOidcSecret(false);
     setEditing(null);
   };
 
@@ -320,6 +331,7 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
           </span>
           <div className="text-[11px] text-slate-500 dark:text-slate-400">
             Client: <span className="font-mono">{acl.sso?.clientId || '—'}</span>
+            {acl.sso?.hasStoredClientSecret ? ' · Secret verschlüsselt' : ''}
             {allowedCount > 0 ? ` · ${allowedCount} erlaubte Konten` : ''}
           </div>
         </div>
@@ -954,19 +966,61 @@ export const AccessListsView: React.FC<AccessListsViewProps> = ({
                         className="w-full px-3 py-2 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                       />
                     </label>
-                    <label className="block">
-                      <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        Client-Secret Umgebungsvariable (kein Klartext!)
-                      </span>
+                    <div className="block">
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Client-Secret (verschlüsselt gespeichert)
+                        </span>
+                        {editing.sso.hasStoredClientSecret && !clearStoredOidcSecret && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClearStoredOidcSecret(true);
+                              setOidcSecretDraft('');
+                            }}
+                            className="text-[11px] text-red-600 dark:text-red-400 hover:underline"
+                          >
+                            Entfernen
+                          </button>
+                        )}
+                      </div>
                       <input
-                        type="text"
-                        value={editing.sso.clientSecretEnv || ''}
-                        onChange={(e) => updateSso({ clientSecretEnv: e.target.value })}
-                        placeholder="FERROPROXY_OIDC_SECRET"
+                        type="password"
+                        autoComplete="new-password"
+                        value={oidcSecretDraft}
+                        onChange={(e) => {
+                          setOidcSecretDraft(e.target.value);
+                          if (e.target.value.trim()) setClearStoredOidcSecret(false);
+                        }}
+                        placeholder={
+                          editing.sso.hasStoredClientSecret && !clearStoredOidcSecret
+                            ? '•••••••••••• (leer lassen zum Beibehalten)'
+                            : 'Client-Secret aus Keycloak / Authentik / IdP'
+                        }
                         className="w-full px-3 py-2 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                       />
-                    </label>
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        {editing.sso.hasStoredClientSecret && !clearStoredOidcSecret
+                          ? 'Aktuell AES-256-GCM verschlüsselt auf dem Server hinterlegt.'
+                          : clearStoredOidcSecret
+                            ? 'Gespeichertes Secret wird beim Speichern entfernt.'
+                            : 'Wird serverseitig mit AES-256-GCM verschlüsselt abgelegt und nie im Klartext zurückgegeben.'}
+                      </p>
+                    </div>
                   </div>
+
+                  <label className="block">
+                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Optional: Fallback-Umgebungsvariable (nur falls kein Secret oben hinterlegt)
+                    </span>
+                    <input
+                      type="text"
+                      value={editing.sso.clientSecretEnv || ''}
+                      onChange={(e) => updateSso({ clientSecretEnv: e.target.value })}
+                      placeholder="Leer lassen oder z. B. FERROPROXY_OIDC_SECRET"
+                      className="w-full px-3 py-2 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                  </label>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <label className="block">

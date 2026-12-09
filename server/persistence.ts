@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProxyState } from '../src/types/proxy.ts';
 
+export interface EncryptedSecretEnvelope {
+  alg: 'aes-256-gcm';
+  iv: string;
+  tag: string;
+  ct: string;
+}
+
 export interface PersistedAuthData {
   adminClaimed: boolean;
   passwords: Array<[string, { salt: string; hashHex: string }]>;
@@ -22,6 +29,7 @@ export interface PersistedAuthData {
   certDnsTokens?: Array<[string, string]>;
   geoipMaxMind?: { accountId: string; licenseKey: string } | null;
   crowdsecApiKey?: string | null;
+  oidcClientSecrets?: Array<[string, EncryptedSecretEnvelope]>;
 }
 
 export type LoadResult<T> =

@@ -13,6 +13,7 @@ import { CrowdSecService } from './server/crowdsecService.ts';
 import { GeoIpService } from './server/geoipService.ts';
 import type { MaxMindCredentials } from './server/geoipService.ts';
 import { PersistenceManager } from './server/persistence.ts';
+import type { EncryptedSecretEnvelope } from './server/persistence.ts';
 import { LiveProxyEngine } from './server/proxyEngine.ts';
 import { SsoService } from './server/ssoService.ts';
 import { INITIAL_PROXY_STATE } from './src/data/initialState.ts';
@@ -108,8 +109,52 @@ const certExportRateLimiter = new Map<string, { count: number; resetAt: number }
 const certPemStore = new Map<string, { fullchainPem: string; privkeyPem: string; etag: string }>();
 const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher / auth.json)
 const certDnsTokenStore = new Map<string, string>(); // certId -> DNS-01 API-Token (nur serverseitig in auth.json)
+const oidcClientSecretStore = new Map<string, EncryptedSecretEnvelope>(); // aclId -> AES-256-GCM verschlüsseltes OIDC Client-Secret
 let geoipMaxMindCreds: MaxMindCredentials | null = null; // Nur serverseitig in auth.json (mode 0o600)
 let crowdsecStoredApiKey: string | null = null; // Optionaler LAPI-Key (nur serverseitig in auth.json, mode 0o600)
+
+const OIDC_SECRET_ENC_KEY = Buffer.from(
+  crypto.hkdfSync('sha256', JWT_SECRET, 'ferroproxy-oidc-secrets-v1', 'aes-256-gcm', 32)
+);
+
+function encryptOidcClientSecret(aclId: string, plaintext: string): EncryptedSecretEnvelope {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', OIDC_SECRET_ENC_KEY, iv);
+  cipher.setAAD(Buffer.from(`oidc-secret:${aclId}`, 'utf8'));
+  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64url'),
+    tag: tag.toString('base64url'),
+    ct: ct.toString('base64url'),
+  };
+}
+
+function decryptOidcClientSecret(aclId: string, env: EncryptedSecretEnvelope): string | null {
+  if (!env || env.alg !== 'aes-256-gcm' || !env.iv || !env.tag || !env.ct) return null;
+  try {
+    const iv = Buffer.from(env.iv, 'base64url');
+    const tag = Buffer.from(env.tag, 'base64url');
+    const ct = Buffer.from(env.ct, 'base64url');
+    if (iv.length !== 12 || tag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', OIDC_SECRET_ENC_KEY, iv);
+    decipher.setAAD(Buffer.from(`oidc-secret:${aclId}`, 'utf8'));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  } catch {
+    console.warn(
+      `[FerroProxy] Konnte verschlüsseltes OIDC Client-Secret für ACL ${aclId} nicht entschlüsseln (FERROPROXY_JWT_SECRET geändert?).`
+    );
+    return null;
+  }
+}
+
+function resolveStoredOidcClientSecret(aclId: string): string | null {
+  const env = oidcClientSecretStore.get(aclId);
+  if (!env) return null;
+  return decryptOidcClientSecret(aclId, env);
+}
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 15;
 const CERT_EXPORT_WINDOW_MS = 60 * 1000;
@@ -156,12 +201,31 @@ function hydrateFromPersistence(): void {
     for (const [k, v] of loadedAuth.certPems || []) certPemStore.set(k, v);
     for (const [k, v] of loadedAuth.certSyncTokens || []) certSyncTokenStore.set(k, v);
     for (const [k, v] of loadedAuth.certDnsTokens || []) certDnsTokenStore.set(k, v);
+    for (const [k, v] of loadedAuth.oidcClientSecrets || []) {
+      if (v && v.alg === 'aes-256-gcm' && v.iv && v.tag && v.ct) {
+        oidcClientSecretStore.set(k, v);
+      }
+    }
     if (loadedAuth.geoipMaxMind?.accountId && loadedAuth.geoipMaxMind?.licenseKey) {
       geoipMaxMindCreds = loadedAuth.geoipMaxMind;
     }
     if (typeof loadedAuth.crowdsecApiKey === 'string' && loadedAuth.crowdsecApiKey.trim()) {
       crowdsecStoredApiKey = loadedAuth.crowdsecApiKey.trim();
     }
+    // Synchronisiere nur Status-Flag hasStoredClientSecret (niemals Secret-Inhalt) in state.accessLists
+    state.accessLists = (state.accessLists || []).map((acl) =>
+      acl.sso
+        ? {
+            ...acl,
+            sso: {
+              ...acl.sso,
+              hasStoredClientSecret: oidcClientSecretStore.has(acl.id),
+              clientSecret: undefined,
+              clearClientSecret: undefined,
+            },
+          }
+        : acl
+    );
   } else if (authResult.status === 'corrupt') {
     persistence.lockWrites(authResult.error);
   } else if (stateResult.status === 'ok' && state.users.length > 0 && !hasEnvAdmin()) {
@@ -178,7 +242,7 @@ geoIpService.loadFromDisk(state.geoIp);
 
 const crowdSecService = new CrowdSecService(state.crowdsec, crowdsecStoredApiKey);
 const botProtectionService = new BotProtectionService(JWT_SECRET.toString('hex'));
-const ssoService = new SsoService(JWT_SECRET.toString('hex'));
+const ssoService = new SsoService(JWT_SECRET.toString('hex'), resolveStoredOidcClientSecret);
 
 const proxyEngine = new LiveProxyEngine(state, certPemStore, {
   enabled: isProxyEnabled,
@@ -202,6 +266,7 @@ function persistAll(): void {
     certDnsTokens: [...certDnsTokenStore.entries()],
     geoipMaxMind: geoipMaxMindCreds,
     crowdsecApiKey: crowdsecStoredApiKey,
+    oidcClientSecrets: [...oidcClientSecretStore.entries()],
   });
   for (const [certId, pem] of certPemStore.entries()) {
     persistence.writeCertFiles(certId, pem.fullchainPem, pem.privkeyPem);
@@ -3670,6 +3735,10 @@ function buildApp(): express.Express {
 
   app.post('/api/v1/access-lists', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const incoming = req.body as AccessList;
+    const aclId =
+      typeof incoming.id === 'string' && incoming.id.trim().length > 0
+        ? incoming.id.trim()
+        : `acl-${Date.now()}`;
     const validModes = new Set(['none', 'basic', 'forward_auth', 'oidc']);
     const authMode = validModes.has(incoming.authMode) ? incoming.authMode : 'basic';
 
@@ -3728,7 +3797,9 @@ function buildApp(): express.Express {
       } else {
         const issuerUrl = (sso.issuerUrl || '').trim();
         const clientId = (sso.clientId || '').trim();
-        const clientSecretEnv = (sso.clientSecretEnv || 'FERROPROXY_OIDC_SECRET').trim();
+        const clientSecretEnv = (sso.clientSecretEnv || '').trim();
+        const rawClientSecret = typeof sso.clientSecret === 'string' ? sso.clientSecret.trim() : '';
+        const clearClientSecret = Boolean(sso.clearClientSecret);
         const callbackPath = (sso.callbackPath || '/_ferroproxy/oidc/callback').trim();
         if (!isHttpUrl(issuerUrl)) {
           res.status(400).json({ error: 'Bitte eine gültige OIDC Issuer-URL (https://…) angeben.' });
@@ -3738,16 +3809,25 @@ function buildApp(): express.Express {
           res.status(400).json({ error: 'Bitte eine OIDC Client-ID angeben.' });
           return;
         }
-        if (!/^[A-Z][A-Z0-9_]*$/.test(clientSecretEnv)) {
+        if (clientSecretEnv && !/^[A-Z][A-Z0-9_]*$/.test(clientSecretEnv)) {
           res.status(400).json({
             error:
-              'Client-Secret darf nicht im Klartext gespeichert werden — bitte nur den Namen einer Umgebungsvariable (z. B. FERROPROXY_OIDC_SECRET) angeben.',
+              'Die optionale Umgebungsvariable darf nur Großbuchstaben, Ziffern und Unterstriche enthalten (z. B. FERROPROXY_OIDC_SECRET).',
           });
           return;
         }
         if (!callbackPath.startsWith('/')) {
           res.status(400).json({ error: 'Der OIDC Callback-Pfad muss mit / beginnen.' });
           return;
+        }
+        if (rawClientSecret.length > 4096) {
+          res.status(400).json({ error: 'Das OIDC Client-Secret überschreitet die maximale Länge.' });
+          return;
+        }
+        if (rawClientSecret.length > 0) {
+          oidcClientSecretStore.set(aclId, encryptOidcClientSecret(aclId, rawClientSecret));
+        } else if (clearClientSecret) {
+          oidcClientSecretStore.delete(aclId);
         }
         const scopes = Array.isArray(sso.scopes)
           ? sso.scopes.map((s) => String(s).trim()).filter(Boolean)
@@ -3759,7 +3839,8 @@ function buildApp(): express.Express {
           copyHeaders: copyHeaders.length > 0 ? copyHeaders : ['X-Auth-User', 'X-Auth-Email'],
           issuerUrl,
           clientId,
-          clientSecretEnv,
+          clientSecretEnv: clientSecretEnv || undefined,
+          hasStoredClientSecret: oidcClientSecretStore.has(aclId),
           scopes: scopes.length > 0 ? scopes : ['openid', 'profile', 'email'],
           callbackPath,
           allowedUsers,
@@ -3768,8 +3849,13 @@ function buildApp(): express.Express {
       }
     }
 
+    if (authMode !== 'oidc') {
+      oidcClientSecretStore.delete(aclId);
+    }
+
     const sanitizedAcl: AccessList = {
       ...incoming,
+      id: aclId,
       authMode,
       sso: sanitizedSso,
       authUsers:
@@ -3810,8 +3896,17 @@ function buildApp(): express.Express {
 
   app.delete('/api/v1/access-lists/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
     const { id } = req.params;
+    const removed = state.accessLists.find((a) => a.id === id);
+    oidcClientSecretStore.delete(id);
     state.accessLists = state.accessLists.filter((a) => a.id !== id);
     state.proxyHosts = state.proxyHosts.map((h) => (h.accessListId === id ? { ...h, accessListId: null } : h));
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      'Zugriffsliste gelöscht',
+      'Zugriffsliste',
+      removed?.name || id
+    );
     res.json(state);
   });
 
@@ -4274,6 +4369,7 @@ function buildApp(): express.Express {
     certPemStore.clear();
     certSyncTokenStore.clear();
     certDnsTokenStore.clear();
+    oidcClientSecretStore.clear();
     state = {
       ...fresh,
       users: state.users,
