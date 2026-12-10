@@ -22,6 +22,7 @@ import type {
   AcmeChallenge,
   AdminSecurityConfig,
   AdminSecurityKeyInfo,
+  AdminSsoConfig,
   AdminUser,
   AuditEntry,
   CertApiConfig,
@@ -59,6 +60,7 @@ interface TokenPayload {
   email: string;
   jti: string;
   purpose: 'session' | '2fa_pending' | '2fa_setup_only';
+  authMethod?: 'password' | 'sso';
   iat: number;
   exp: number;
 }
@@ -86,11 +88,13 @@ interface AuthedRequest extends Request {
   authTokenJti?: string;
   authTokenExp?: number;
   authTokenPurpose?: 'session' | '2fa_setup_only';
+  authMethod?: 'password' | 'sso';
   authRawToken?: string;
   clientIpNormalized?: string;
 }
 
 const ADMIN_SESSION_COOKIE = '__fp_admin_session';
+const ADMIN_SSO_NONCE_COOKIE = '__fp_admin_sso_nonce';
 const REMEMBER_ME_TTL_HOURS = 24 * 30; // 30 Tage bei "Angemeldet bleiben"
 
 function cloneInitialState(): ProxyState {
@@ -107,20 +111,35 @@ const revokedTokens = new Map<string, number>(); // jti -> exp (Unix-Sekunden), 
 const authRateLimiter = new Map<string, { count: number; resetAt: number }>();
 const certExportRateLimiter = new Map<string, { count: number; resetAt: number }>();
 const certPemStore = new Map<string, { fullchainPem: string; privkeyPem: string; etag: string }>();
-const certSyncTokenStore = new Map<string, string>(); // sourceId -> Bearer-Token (nur im Arbeitsspeicher / auth.json)
+const certSyncTokenStore = new Map<string, EncryptedSecretEnvelope>(); // sourceId -> AES-256-GCM verschlüsseltes Bearer-Token (nur in auth.json)
 const certDnsTokenStore = new Map<string, string>(); // certId -> DNS-01 API-Token (nur serverseitig in auth.json)
 const oidcClientSecretStore = new Map<string, EncryptedSecretEnvelope>(); // aclId -> AES-256-GCM verschlüsseltes OIDC Client-Secret
+let adminSsoClientSecret: EncryptedSecretEnvelope | null = null; // AES-256-GCM verschlüsseltes Admin-SSO Client-Secret
 let geoipMaxMindCreds: MaxMindCredentials | null = null; // Nur serverseitig in auth.json (mode 0o600)
 let crowdsecStoredApiKey: string | null = null; // Optionaler LAPI-Key (nur serverseitig in auth.json, mode 0o600)
+
+interface PendingAdminSsoFlow {
+  nonceHash: string;
+  codeVerifier: string;
+  oidcNonce: string;
+  redirectUri: string;
+  rememberMe: boolean;
+  expiresAt: number;
+}
+
+const adminSsoGlobal = globalThis as typeof globalThis & {
+  __fpAdminSsoFlows?: Map<string, PendingAdminSsoFlow>;
+};
+const pendingAdminSsoFlows = (adminSsoGlobal.__fpAdminSsoFlows ??= new Map<string, PendingAdminSsoFlow>());
 
 const OIDC_SECRET_ENC_KEY = Buffer.from(
   crypto.hkdfSync('sha256', JWT_SECRET, 'ferroproxy-oidc-secrets-v1', 'aes-256-gcm', 32)
 );
 
-function encryptOidcClientSecret(aclId: string, plaintext: string): EncryptedSecretEnvelope {
+function encryptSecretEnvelope(aad: string, plaintext: string): EncryptedSecretEnvelope {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', OIDC_SECRET_ENC_KEY, iv);
-  cipher.setAAD(Buffer.from(`oidc-secret:${aclId}`, 'utf8'));
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
   const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return {
@@ -131,7 +150,7 @@ function encryptOidcClientSecret(aclId: string, plaintext: string): EncryptedSec
   };
 }
 
-function decryptOidcClientSecret(aclId: string, env: EncryptedSecretEnvelope): string | null {
+function decryptSecretEnvelope(aad: string, env: EncryptedSecretEnvelope): string | null {
   if (!env || env.alg !== 'aes-256-gcm' || !env.iv || !env.tag || !env.ct) return null;
   try {
     const iv = Buffer.from(env.iv, 'base64url');
@@ -139,21 +158,68 @@ function decryptOidcClientSecret(aclId: string, env: EncryptedSecretEnvelope): s
     const ct = Buffer.from(env.ct, 'base64url');
     if (iv.length !== 12 || tag.length !== 16) return null;
     const decipher = crypto.createDecipheriv('aes-256-gcm', OIDC_SECRET_ENC_KEY, iv);
-    decipher.setAAD(Buffer.from(`oidc-secret:${aclId}`, 'utf8'));
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
   } catch {
+    return null;
+  }
+}
+
+function encryptOidcClientSecret(aclId: string, plaintext: string): EncryptedSecretEnvelope {
+  return encryptSecretEnvelope(`oidc-secret:${aclId}`, plaintext);
+}
+
+function decryptOidcClientSecret(aclId: string, env: EncryptedSecretEnvelope): string | null {
+  const res = decryptSecretEnvelope(`oidc-secret:${aclId}`, env);
+  if (res === null) {
     console.warn(
       `[FerroProxy] Konnte verschlüsseltes OIDC Client-Secret für ACL ${aclId} nicht entschlüsseln (FERROPROXY_JWT_SECRET geändert?).`
     );
-    return null;
   }
+  return res;
 }
 
 function resolveStoredOidcClientSecret(aclId: string): string | null {
   const env = oidcClientSecretStore.get(aclId);
   if (!env) return null;
   return decryptOidcClientSecret(aclId, env);
+}
+
+function encryptAdminSsoClientSecret(plaintext: string): EncryptedSecretEnvelope {
+  return encryptSecretEnvelope('admin-oidc-secret:v1', plaintext);
+}
+
+function resolveAdminSsoClientSecret(): string {
+  if (adminSsoClientSecret) {
+    const decrypted = decryptSecretEnvelope('admin-oidc-secret:v1', adminSsoClientSecret);
+    if (decrypted) return decrypted.trim();
+    console.warn(
+      '[FerroProxy] Konnte verschlüsseltes Admin-SSO Client-Secret nicht entschlüsseln (FERROPROXY_JWT_SECRET geändert?).'
+    );
+  }
+  const envName = (state.adminSecurity.sso?.clientSecretEnv || '').trim();
+  if (/^[A-Z][A-Z0-9_]*$/.test(envName) && process.env[envName]) {
+    return process.env[envName]!.trim();
+  }
+  return '';
+}
+
+function encryptCertSyncToken(sourceId: string, plaintext: string): EncryptedSecretEnvelope {
+  return encryptSecretEnvelope(`cert-sync-token:${sourceId}`, plaintext);
+}
+
+function resolveCertSyncToken(sourceId: string): string {
+  const env = certSyncTokenStore.get(sourceId);
+  if (!env) return '';
+  const decrypted = decryptSecretEnvelope(`cert-sync-token:${sourceId}`, env);
+  if (!decrypted) {
+    console.warn(
+      `[FerroProxy] Konnte verschlüsseltes Cert-Sync API-Token für Quelle ${sourceId} nicht entschlüsseln (FERROPROXY_JWT_SECRET geändert?).`
+    );
+    return '';
+  }
+  return decrypted.trim();
 }
 const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_ATTEMPTS = 15;
@@ -173,8 +239,19 @@ function hydrateFromPersistence(): void {
       ...cloneInitialState(),
       ...stateResult.data,
     };
+    if (state.users.length > 1) {
+      const primary =
+        state.users.find((u) => u.enabled && u.id.startsWith('usr-admin-')) ||
+        state.users.find((u) => u.enabled) ||
+        state.users[0];
+      const removedIds = state.users.filter((u) => u.id !== primary.id).map((u) => u.id);
+      state.users = [{ ...primary, enabled: true }];
+      console.log(
+        `[FerroProxy] Einzel-Admin-Modus aktiv: Behalte primäres Admin-Konto (${primary.email}), ${removedIds.length} zusätzliche Konten ignoriert.`
+      );
+    }
     console.log(
-      `[FerroProxy] Konfiguration geladen (${state.proxyHosts.length} Proxy-Hosts, ${state.certificates.length} Zertifikate, ${state.users.length} Admin-Konten${stateResult.recoveredFromBackup ? ', aus .bak wiederhergestellt' : ''}).`
+      `[FerroProxy] Konfiguration geladen (${state.proxyHosts.length} Proxy-Hosts, ${state.certificates.length} Zertifikate, ${state.users.length} Admin-Konto${stateResult.recoveredFromBackup ? ', aus .bak wiederhergestellt' : ''}).`
     );
   } else if (stateResult.status === 'corrupt') {
     persistence.lockWrites(stateResult.error);
@@ -192,19 +269,40 @@ function hydrateFromPersistence(): void {
   const authResult = persistence.loadAuthSafe();
   if (authResult.status === 'ok') {
     const loadedAuth = authResult.data;
+    const allowedUserIds = new Set<string>(['usr-env-admin', ...state.users.map((u) => u.id)]);
     adminClaimed = Boolean(loadedAuth.adminClaimed);
-    for (const [k, v] of loadedAuth.passwords || []) passwordStore.set(k, v);
-    for (const [k, v] of loadedAuth.totp || []) totpStore.set(k, v);
+    for (const [k, v] of loadedAuth.passwords || []) {
+      if (allowedUserIds.has(k)) passwordStore.set(k, v);
+    }
+    for (const [k, v] of loadedAuth.totp || []) {
+      if (allowedUserIds.has(k)) totpStore.set(k, v);
+    }
     for (const [k, v] of loadedAuth.webauthn || []) {
-      webauthnStore.set(k, v as StoredWebAuthnKey[]);
+      if (allowedUserIds.has(k)) webauthnStore.set(k, v as StoredWebAuthnKey[]);
     }
     for (const [k, v] of loadedAuth.certPems || []) certPemStore.set(k, v);
-    for (const [k, v] of loadedAuth.certSyncTokens || []) certSyncTokenStore.set(k, v);
+    for (const [k, v] of loadedAuth.certSyncTokens || []) {
+      if (typeof v === 'string' && v.trim()) {
+        // Transparente Migration älterer Klartext-Einträge auf AES-256-GCM
+        certSyncTokenStore.set(k, encryptCertSyncToken(k, v.trim()));
+      } else if (v && typeof v === 'object' && v.alg === 'aes-256-gcm' && v.iv && v.tag && v.ct) {
+        certSyncTokenStore.set(k, v);
+      }
+    }
     for (const [k, v] of loadedAuth.certDnsTokens || []) certDnsTokenStore.set(k, v);
     for (const [k, v] of loadedAuth.oidcClientSecrets || []) {
       if (v && v.alg === 'aes-256-gcm' && v.iv && v.tag && v.ct) {
         oidcClientSecretStore.set(k, v);
       }
+    }
+    if (
+      loadedAuth.adminSsoClientSecret &&
+      loadedAuth.adminSsoClientSecret.alg === 'aes-256-gcm' &&
+      loadedAuth.adminSsoClientSecret.iv &&
+      loadedAuth.adminSsoClientSecret.tag &&
+      loadedAuth.adminSsoClientSecret.ct
+    ) {
+      adminSsoClientSecret = loadedAuth.adminSsoClientSecret;
     }
     if (loadedAuth.geoipMaxMind?.accountId && loadedAuth.geoipMaxMind?.licenseKey) {
       geoipMaxMindCreds = loadedAuth.geoipMaxMind;
@@ -212,7 +310,31 @@ function hydrateFromPersistence(): void {
     if (typeof loadedAuth.crowdsecApiKey === 'string' && loadedAuth.crowdsecApiKey.trim()) {
       crowdsecStoredApiKey = loadedAuth.crowdsecApiKey.trim();
     }
-    // Synchronisiere nur Status-Flag hasStoredClientSecret (niemals Secret-Inhalt) in state.accessLists
+    // Synchronisiere Status-Flags für gespeicherte Secrets (niemals Klartext im State)
+    if (state.certSync?.sources) {
+      state.certSync.sources = state.certSync.sources.map((src) => ({
+        id: src.id,
+        name: src.name,
+        baseUrl: src.baseUrl,
+        hasToken: certSyncTokenStore.has(src.id),
+        domainFilter: Array.isArray(src.domainFilter) ? src.domainFilter : [],
+        syncIntervalMins: Number(src.syncIntervalMins) || 60,
+        allowSelfSignedTls: Boolean(src.allowSelfSignedTls),
+        enabled: src.enabled !== false,
+        lastSyncAt: src.lastSyncAt,
+        lastSyncStatus: src.lastSyncStatus || 'idle',
+        lastSyncMessage: src.lastSyncMessage,
+        syncedCount: Number(src.syncedCount) || 0,
+      }));
+    }
+    if (state.adminSecurity.sso) {
+      state.adminSecurity.sso = {
+        ...state.adminSecurity.sso,
+        hasStoredClientSecret: Boolean(adminSsoClientSecret),
+        clientSecret: undefined,
+        clearClientSecret: undefined,
+      };
+    }
     state.accessLists = (state.accessLists || []).map((acl) =>
       acl.sso
         ? {
@@ -230,7 +352,7 @@ function hydrateFromPersistence(): void {
     persistence.lockWrites(authResult.error);
   } else if (stateResult.status === 'ok' && state.users.length > 0 && !hasEnvAdmin()) {
     persistence.lockWrites(
-      'state.json enthält Admin-Konten, aber auth.json fehlt. Schreibschutz aktiviert, um bestehende Konfiguration nicht zu überschreiben.'
+      'state.json enthält ein Admin-Konto, aber auth.json fehlt. Schreibschutz aktiviert, um bestehende Konfiguration nicht zu überschreiben.'
     );
   }
 }
@@ -267,6 +389,7 @@ function persistAll(): void {
     geoipMaxMind: geoipMaxMindCreds,
     crowdsecApiKey: crowdsecStoredApiKey,
     oidcClientSecrets: [...oidcClientSecretStore.entries()],
+    adminSsoClientSecret,
   });
   for (const [certId, pem] of certPemStore.entries()) {
     persistence.writeCertFiles(certId, pem.fullchainPem, pem.privkeyPem);
@@ -324,10 +447,6 @@ function isSafePemPath(val: string): boolean {
   const trimmed = val.trim();
   if (!trimmed || trimmed.includes('..') || trimmed.includes('\0')) return false;
   return /^[A-Za-z0-9_./-]+$/.test(trimmed);
-}
-
-function isSafeEnvVarName(val: string): boolean {
-  return /^[A-Z][A-Z0-9_]{1,63}$/.test(val.trim());
 }
 
 function checkCertExportRateLimit(ip: string): { allowed: boolean; retryAfterSecs: number } {
@@ -654,7 +773,8 @@ function base64UrlToBuffer(input: string): Buffer {
 function signToken(
   user: AdminUser,
   ttlSeconds: number,
-  purpose: 'session' | '2fa_pending' | '2fa_setup_only' = 'session'
+  purpose: 'session' | '2fa_pending' | '2fa_setup_only' = 'session',
+  authMethod: 'password' | 'sso' = 'password'
 ): string {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
@@ -663,6 +783,7 @@ function signToken(
     email: user.email,
     jti: crypto.randomUUID(),
     purpose,
+    authMethod,
     iat: nowSec,
     exp: nowSec + Math.max(60, ttlSeconds),
   };
@@ -674,8 +795,12 @@ function signToken(
   return `${header}.${payload}.${base64UrlEncode(signature)}`;
 }
 
-function signSessionToken(user: AdminUser, ttlHours: number): string {
-  return signToken(user, Math.max(1, ttlHours) * 3600, 'session');
+function signSessionToken(
+  user: AdminUser,
+  ttlHours: number,
+  authMethod: 'password' | 'sso' = 'password'
+): string {
+  return signToken(user, Math.max(1, ttlHours) * 3600, 'session', authMethod);
 }
 
 function resolveSessionTtlHours(rememberMe: boolean | undefined): number {
@@ -691,36 +816,134 @@ function isHttpsRequest(req: Request): boolean {
     .toLowerCase();
   if (xfp === 'https') return true;
   const origin = String(req.headers.origin || '').toLowerCase();
-  return origin.startsWith('https://');
+  if (origin.startsWith('https://')) return true;
+  const appUrl = (process.env.APP_URL || '').trim().toLowerCase();
+  return appUrl.startsWith('https://');
 }
 
 function setAdminSessionCookie(req: Request, res: Response, token: string, ttlSeconds: number): void {
   const maxAge = Math.max(60, Math.floor(ttlSeconds));
   const attrs = isHttpsRequest(req)
-    ? `Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=None; Partitioned`
+    ? `Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=None`
     : `Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax`;
-  res.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE}=${token}; ${attrs}`);
+  res.append('Set-Cookie', `${ADMIN_SESSION_COOKIE}=${token}; ${attrs}`);
 }
 
 function clearAdminSessionCookie(req: Request, res: Response): void {
   const attrs = isHttpsRequest(req)
-    ? 'Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned'
+    ? 'Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None'
     : 'Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax';
-  res.setHeader('Set-Cookie', `${ADMIN_SESSION_COOKIE}=; ${attrs}`);
+  res.append('Set-Cookie', `${ADMIN_SESSION_COOKIE}=; ${attrs}`);
 }
 
-function extractAdminSessionCookie(req: Request): string {
+function setAdminSsoNonceCookie(req: Request, res: Response, nonce: string): void {
+  const attrs = isHttpsRequest(req)
+    ? 'Path=/api/v1/auth/sso/callback; Max-Age=600; HttpOnly; Secure; SameSite=None'
+    : 'Path=/api/v1/auth/sso/callback; Max-Age=600; HttpOnly; SameSite=Lax';
+  res.append('Set-Cookie', `${ADMIN_SSO_NONCE_COOKIE}=${nonce}; ${attrs}`);
+}
+
+function clearAdminSsoNonceCookie(req: Request, res: Response): void {
+  const attrs = isHttpsRequest(req)
+    ? 'Path=/api/v1/auth/sso/callback; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None'
+    : 'Path=/api/v1/auth/sso/callback; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax';
+  res.append('Set-Cookie', `${ADMIN_SSO_NONCE_COOKIE}=; ${attrs}`);
+}
+
+function extractCookieByName(req: Request, cookieName: string): string {
   const raw = req.headers.cookie;
   if (!raw || typeof raw !== 'string') return '';
   for (const part of raw.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
-    if (key === ADMIN_SESSION_COOKIE) {
+    if (key === cookieName) {
       return part.slice(idx + 1).trim();
     }
   }
   return '';
+}
+
+function extractAdminSessionCookie(req: Request): string {
+  return extractCookieByName(req, ADMIN_SESSION_COOKIE);
+}
+
+function resolveAdminSsoRedirectUri(req: Request, sso: AdminSsoConfig): string {
+  const explicitBase = (sso.publicBaseUrl || '').trim().replace(/\/+$/, '');
+  if (explicitBase) {
+    return `${explicitBase}/api/v1/auth/sso/callback`;
+  }
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl) {
+    return `${appUrl}/api/v1/auth/sso/callback`;
+  }
+  const proto = isHttpsRequest(req) ? 'https' : 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}/api/v1/auth/sso/callback`;
+}
+
+function isSsoIdentityAuthorizedForAdmin(
+  sso: AdminSsoConfig,
+  identity: { email: string; user: string; sub: string; groups: string[] }
+): boolean {
+  if (sso.allowAllAuthenticated) return true;
+  const allowedGroups = (sso.allowedGroups || []).map((g) => g.trim().toLowerCase()).filter(Boolean);
+  const allowedEmails = (sso.allowedEmails || []).map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (allowedGroups.length === 0 && allowedEmails.length === 0) {
+    return false;
+  }
+  const userGroups = identity.groups.map((g) => g.trim().toLowerCase()).filter(Boolean);
+  if (allowedGroups.some((g) => userGroups.includes(g))) {
+    return true;
+  }
+  const candidates = [identity.email, identity.user, identity.sub]
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+  for (const rule of allowedEmails) {
+    if (rule.startsWith('*@')) {
+      const suffix = rule.slice(1);
+      if (candidates.some((c) => c.endsWith(suffix))) return true;
+    } else if (candidates.includes(rule)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function renderAdminSsoCallbackHtml(success: boolean, errorMessage?: string): string {
+  const payload = success
+    ? { type: 'FERROPROXY_SSO_SUCCESS' }
+    : { type: 'FERROPROXY_SSO_ERROR', error: errorMessage || 'SSO-Anmeldung fehlgeschlagen.' };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const redirectTarget = success
+    ? '/'
+    : `/?sso_error=${encodeURIComponent(errorMessage || 'SSO-Anmeldung fehlgeschlagen.')}`;
+  const safeRedirectJson = JSON.stringify(redirectTarget).replace(/</g, '\\u003c');
+  const statusText = success
+    ? 'SSO-Anmeldung erfolgreich. Sie werden weitergeleitet…'
+    : 'SSO-Anmeldung fehlgeschlagen. Sie werden zurück zur Anmeldung geleitet…';
+  return `<!doctype html>
+<html lang="de">
+  <head><meta charset="utf-8" /><title>FerroProxy SSO</title></head>
+  <body style="font-family:system-ui,sans-serif;padding:24px;color:#0f172a;">
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        if (window.opener) {
+          try {
+            window.opener.postMessage(msg, window.location.origin);
+          } catch (e) {}
+          window.close();
+        } else {
+          window.location.replace(${safeRedirectJson});
+        }
+      })();
+    </script>
+    <p>${statusText}</p>
+  </body>
+</html>`;
 }
 
 function isValidCookieMutationOrigin(req: Request): boolean {
@@ -1441,10 +1664,10 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
   }
 
   let user: AdminUser | undefined;
-  if (payload.sub === 'usr-env-admin' && hasEnvAdmin()) {
-    user = getEnvAdminUser();
+  if (hasEnvAdmin()) {
+    user = payload.sub === 'usr-env-admin' ? getEnvAdminUser() : undefined;
   } else {
-    user = state.users.find((u) => u.id === payload.sub);
+    user = state.users[0]?.id === payload.sub ? state.users[0] : undefined;
   }
 
   if (!user || !user.enabled) {
@@ -1460,8 +1683,10 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
     return;
   }
 
-  // Enforce global mandatory 2FA on all non-2FA-setup routes
+  // Enforce global mandatory 2FA on all non-2FA-setup routes (SSO sessions delegate MFA to IdP)
+  const authMethod: 'password' | 'sso' = payload.authMethod === 'sso' ? 'sso' : 'password';
   const mustEnroll2fa =
+    authMethod !== 'sso' &&
     Boolean(state.adminSecurity.require2fa) &&
     !userHas2faEnrolled(user.id) &&
     !is2faEmergencyDisabledFor(user.email);
@@ -1478,6 +1703,7 @@ function requireAdminAuth(req: AuthedRequest, res: Response, next: NextFunction)
   req.authTokenJti = payload.jti;
   req.authTokenExp = payload.exp;
   req.authTokenPurpose = payload.purpose as 'session' | '2fa_setup_only';
+  req.authMethod = authMethod;
   req.authRawToken = token;
   next();
 }
@@ -1501,9 +1727,9 @@ async function executeCertSyncSource(
     return { ok: false, httpStatus: 400, syncedCount: 0, error: urlCheck.error };
   }
 
-  const bearerToken = certSyncTokenStore.get(source.id) || (process.env[source.tokenEnv] || '').trim();
+  const bearerToken = resolveCertSyncToken(source.id);
   if (!bearerToken) {
-    const msg = `Kein API-Token hinterlegt (weder in der Quelle gespeichert noch über ${source.tokenEnv} gesetzt).`;
+    const msg = 'Kein gültiges Zertifikats-API-Token für diesen Zertifikats-Hub hinterlegt.';
     source.lastSyncAt = new Date().toISOString();
     source.lastSyncStatus = 'error';
     source.lastSyncMessage = msg;
@@ -1575,10 +1801,11 @@ async function executeCertSyncSource(
 
       const slug = domains[0].replace(/[^a-z0-9.-]/gi, '_');
       const syncedId = `cert-sync-${source.id.slice(-6)}-${String(item.id || slug).replace(/[^a-z0-9_-]/gi, '')}`;
-      const baseDir = source.targetDir.replace(/\/+$/, '');
-      const certPath = `${baseDir}/${slug}/fullchain.pem`;
-      const keyPath = `${baseDir}/${slug}/privkey.pem`;
-      if (!isSafePemPath(certPath) || !isSafePemPath(keyPath)) continue;
+      const certsBaseDir = persistence.dataDir
+        ? path.join(persistence.dataDir, 'certs')
+        : '/data/certs';
+      const certPath = path.join(certsBaseDir, `${syncedId}-fullchain.pem`);
+      const keyPath = path.join(certsBaseDir, `${syncedId}-privkey.pem`);
 
       const nextCert: TlsCertificate = {
         id: syncedId,
@@ -1646,6 +1873,7 @@ async function executeCertSyncSource(
 
 function buildApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1722,12 +1950,214 @@ function buildApp(): express.Express {
   });
 
   app.get('/api/v1/auth/status', (req: Request, res: Response) => {
+    const sso = state.adminSecurity.sso;
+    const ssoReady = Boolean(
+      !needsBootstrap() && sso?.enabled && sso.issuerUrl?.trim() && sso.clientId?.trim()
+    );
     res.json({
       needsBootstrap: needsBootstrap(),
       envAdminActive: hasEnvAdmin(),
       clientIp: normalizeClientIp(req),
       enforceIpAllowlist: state.adminSecurity.enforceIpAllowlist,
+      sso: {
+        enabled: ssoReady,
+        providerName: (sso?.providerName || 'SSO').trim() || 'SSO',
+      },
     });
+  });
+
+  app.get('/api/v1/auth/sso/url', async (req: Request, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSecs));
+      res.status(429).json({
+        error: `Zu viele Anmeldeversuche. Bitte in ${rate.retryAfterSecs} Sekunden erneut versuchen.`,
+      });
+      return;
+    }
+
+    if (
+      state.adminSecurity.enforceIpAllowlist &&
+      !ipAllowedByList(clientIp, state.adminSecurity.allowedCidrs, false)
+    ) {
+      res.status(403).json({
+        error: `SSO-Anmeldung von IP ${clientIp} durch globale Admin-IP-Allowlist abgelehnt.`,
+      });
+      return;
+    }
+
+    const sso = state.adminSecurity.sso;
+    if (needsBootstrap() || !sso?.enabled || !sso.issuerUrl?.trim() || !sso.clientId?.trim()) {
+      res.status(400).json({ error: 'Admin-SSO ist derzeit nicht aktiviert oder unvollständig konfiguriert.' });
+      return;
+    }
+
+    try {
+      const discovery = await ssoService.discoverOidc(sso.issuerUrl.trim());
+      const redirectUri = resolveAdminSsoRedirectUri(req, sso);
+
+      // Prune expired flows and cap map size
+      const now = Date.now();
+      for (const [k, v] of pendingAdminSsoFlows.entries()) {
+        if (v.expiresAt <= now) pendingAdminSsoFlows.delete(k);
+      }
+      while (pendingAdminSsoFlows.size >= 500) {
+        const oldest = pendingAdminSsoFlows.keys().next().value;
+        if (!oldest) break;
+        pendingAdminSsoFlows.delete(oldest);
+      }
+
+      const oauthState = crypto.randomBytes(32).toString('hex');
+      const stateNonce = crypto.randomBytes(32).toString('hex');
+      const oidcNonce = crypto.randomBytes(24).toString('base64url');
+      const codeVerifier = crypto.randomBytes(32).toString('base64url');
+      const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+      const rememberMe = String(req.query.rememberMe || '1') !== '0';
+
+      pendingAdminSsoFlows.set(oauthState, {
+        nonceHash: crypto.createHash('sha256').update(stateNonce, 'utf8').digest('hex'),
+        codeVerifier,
+        oidcNonce,
+        redirectUri,
+        rememberMe,
+        expiresAt: now + 10 * 60 * 1000,
+      });
+
+      const scopes = (sso.scopes && sso.scopes.length > 0 ? sso.scopes : ['openid', 'profile', 'email', 'groups']).join(' ');
+      const authUrl = new URL(discovery.authorization_endpoint);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', sso.clientId.trim());
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('scope', scopes);
+      authUrl.searchParams.set('state', oauthState);
+      authUrl.searchParams.set('nonce', oidcNonce);
+      authUrl.searchParams.set('code_challenge', codeChallenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+
+      setAdminSsoNonceCookie(req, res, stateNonce);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ url: authUrl.toString(), redirectUri });
+    } catch (err) {
+      res.status(400).json({
+        error: `OIDC-Provider konnte nicht kontaktiert werden: ${err instanceof Error ? err.message : 'Unbekannter Fehler'}`,
+      });
+    }
+  });
+
+  const handleAdminSsoCallback = async (req: Request, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    clearAdminSsoNonceCookie(req, res);
+    res.setHeader('Cache-Control', 'no-store');
+
+    const fail = (status: 400 | 401 | 403 | 500, message: string) => {
+      res.status(status).type('text/html; charset=utf-8').send(renderAdminSsoCallbackHtml(false, message));
+    };
+
+    if (
+      state.adminSecurity.enforceIpAllowlist &&
+      !ipAllowedByList(clientIp, state.adminSecurity.allowedCidrs, false)
+    ) {
+      fail(403, `Anmeldung von IP ${clientIp} durch globale Admin-IP-Allowlist abgelehnt.`);
+      return;
+    }
+
+    const sso = state.adminSecurity.sso;
+    if (needsBootstrap() || !sso?.enabled || !sso.issuerUrl?.trim() || !sso.clientId?.trim()) {
+      fail(400, 'Admin-SSO ist nicht aktiviert.');
+      return;
+    }
+
+    const oauthErr = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (oauthErr) {
+      fail(403, `Identity Provider meldete Fehler: ${oauthErr.slice(0, 80)}`);
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const cookieNonce = extractCookieByName(req, ADMIN_SSO_NONCE_COOKIE);
+    const pending = stateParam ? pendingAdminSsoFlows.get(stateParam) : undefined;
+    if (stateParam) pendingAdminSsoFlows.delete(stateParam); // Single-use
+
+    if (!code || !pending || pending.expiresAt <= Date.now() || !cookieNonce) {
+      fail(401, 'OIDC-Anmeldesitzung abgelaufen oder ungültig. Bitte erneut versuchen.');
+      return;
+    }
+
+    const actualNonceHash = crypto.createHash('sha256').update(cookieNonce, 'utf8').digest('hex');
+    if (!timingSafeStringEqual(actualNonceHash, pending.nonceHash)) {
+      fail(401, 'OIDC CSRF-Statusprüfung fehlgeschlagen. Bitte erneut anmelden.');
+      return;
+    }
+
+    try {
+      const clientSecret = resolveAdminSsoClientSecret();
+      const verified = await ssoService.exchangeAndVerifyOidcCode({
+        issuerUrl: sso.issuerUrl.trim(),
+        clientId: sso.clientId.trim(),
+        clientSecret,
+        code,
+        redirectUri: pending.redirectUri,
+        codeVerifier: pending.codeVerifier,
+        expectedNonce: pending.oidcNonce,
+        groupsClaim: sso.groupsClaim || 'groups',
+      });
+
+      if (!isSsoIdentityAuthorizedForAdmin(sso, verified)) {
+        appendAudit(
+          verified.email || verified.user || verified.sub || 'SSO',
+          clientIp,
+          `Admin-SSO abgelehnt (keine Berechtigung via ${sso.providerName || 'SSO'})`,
+          'Sicherheit',
+          verified.email || verified.user || verified.sub
+        );
+        fail(
+          403,
+          `Das SSO-Konto „${verified.email || verified.user}“ besitzt keine Admin-Berechtigung für FerroProxy.`
+        );
+        return;
+      }
+
+      const adminUser = hasEnvAdmin() ? getEnvAdminUser() : state.users[0];
+      if (!adminUser || !adminUser.enabled) {
+        fail(403, 'Das lokale Admin-Konto existiert nicht oder ist deaktiviert.');
+        return;
+      }
+
+      if (adminUser.allowedIps.length > 0 && !ipAllowedByList(clientIp, adminUser.allowedIps, false)) {
+        fail(403, `Admin-Konto darf sich von IP ${clientIp} nicht anmelden.`);
+        return;
+      }
+
+      resetAuthRateLimit(clientIp);
+      adminUser.lastLoginAt = nowStamp();
+      const ssoIdentityLabel = verified.email || verified.user || verified.sub;
+      appendAudit(
+        adminUser.email,
+        clientIp,
+        `Admin per SSO angemeldet (${ssoIdentityLabel} via ${sso.providerName || 'SSO'})`,
+        'Sicherheit',
+        ssoIdentityLabel
+      );
+
+      const ttlHours = resolveSessionTtlHours(pending.rememberMe);
+      const token = signSessionToken(adminUser, ttlHours, 'sso');
+      setAdminSessionCookie(req, res, token, ttlHours * 3600);
+      res.status(200).type('text/html; charset=utf-8').send(renderAdminSsoCallbackHtml(true));
+    } catch (err) {
+      fail(
+        400,
+        `SSO-Verifizierung fehlgeschlagen: ${err instanceof Error ? err.message : 'Unbekannter Fehler'}`
+      );
+    }
+  };
+
+  app.get('/api/v1/auth/sso/callback', (req: Request, res: Response) => {
+    void handleAdminSsoCallback(req, res);
+  });
+  app.get('/api/v1/auth/sso/callback/', (req: Request, res: Response) => {
+    void handleAdminSsoCallback(req, res);
   });
 
   app.post('/api/v1/auth/bootstrap', (req: Request, res: Response) => {
@@ -1923,9 +2353,13 @@ function buildApp(): express.Express {
         respondLoginSuccess(envAdmin, 'Angemeldet (Env-Admin)');
         return;
       }
+      res.status(401).json({ error: 'Ungültige E-Mail-Adresse oder falsches Passwort.' });
+      return;
     }
 
-    const user = state.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    const primaryAdmin = state.users[0];
+    const user =
+      primaryAdmin && primaryAdmin.email.toLowerCase() === cleanEmail ? primaryAdmin : undefined;
     const pwdRec = user ? passwordStore.get(user.id) : undefined;
     if (!user || !pwdRec || !verifyPasswordScrypt(cleanPassword, pwdRec)) {
       res.status(401).json({ error: 'Ungültige E-Mail-Adresse oder falsches Passwort.' });
@@ -2467,7 +2901,10 @@ function buildApp(): express.Express {
     const freshUser = findAdminById(req.authUser!.id) || req.authUser!;
     const twoFaBypassed = is2faEmergencyDisabledFor(freshUser.email);
     const requires2faSetup =
-      Boolean(state.adminSecurity.require2fa) && !userHas2faEnrolled(freshUser.id) && !twoFaBypassed;
+      req.authMethod !== 'sso' &&
+      Boolean(state.adminSecurity.require2fa) &&
+      !userHas2faEnrolled(freshUser.id) &&
+      !twoFaBypassed;
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: req.authRawToken,
@@ -3612,20 +4049,6 @@ function buildApp(): express.Express {
       return;
     }
 
-    const tokenEnv = String(body.tokenEnv || 'FERROPROXY_CERT_SYNC_TOKEN').trim().toUpperCase();
-    if (!isSafeEnvVarName(tokenEnv)) {
-      res.status(400).json({
-        error: 'Ungültiger Umgebungsvariablen-Name (nur Großbuchstaben, Ziffern und Unterstrich, z. B. FERROPROXY_SYNC_TOKEN).',
-      });
-      return;
-    }
-
-    const targetDir = String(body.targetDir || '/data/certs/synced').trim();
-    if (!isSafePemPath(targetDir)) {
-      res.status(400).json({ error: 'Ungültiges Zielverzeichnis (keine ".." erlaubt).' });
-      return;
-    }
-
     const domainFilter = Array.isArray(body.domainFilter)
       ? body.domainFilter.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
       : [];
@@ -3639,20 +4062,28 @@ function buildApp(): express.Express {
     const sourceId = existing ? existing.id : `csync-${crypto.randomBytes(6).toString('hex')}`;
 
     const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
-    if (rawToken) {
-      certSyncTokenStore.set(sourceId, rawToken);
+    if (rawToken.length > 512) {
+      res.status(400).json({ error: 'Das angegebene Zertifikats-API-Token ist ungültig lang.' });
+      return;
     }
-    const hasToken = certSyncTokenStore.has(sourceId) || Boolean(process.env[tokenEnv]);
+    if (!rawToken && !certSyncTokenStore.has(sourceId)) {
+      res.status(400).json({
+        error: 'Bitte das Zertifikats-API-Token der Remote-FerroProxy-Instanz angeben.',
+      });
+      return;
+    }
+    if (rawToken) {
+      certSyncTokenStore.set(sourceId, encryptCertSyncToken(sourceId, rawToken));
+    }
+    const hasToken = certSyncTokenStore.has(sourceId);
 
     const nextSource: CertSyncSource = {
       id: sourceId,
       name,
       baseUrl: urlCheck.normalized,
-      tokenEnv,
       hasToken,
       domainFilter,
       syncIntervalMins,
-      targetDir,
       allowSelfSignedTls: Boolean(body.allowSelfSignedTls),
       enabled: body.enabled !== false,
       lastSyncAt: existing?.lastSyncAt,
@@ -4188,9 +4619,27 @@ function buildApp(): express.Express {
     res.json(state);
   });
 
-  // Admin-Konten (einfach 1, 2 oder mehrere Admins — ohne Gruppen/Rollen)
+  // Einzel-Admin-Konto (nur ein Administrator-Zugang zulässig)
   app.post('/api/v1/users', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    if (req.authUser?.id === 'usr-env-admin' || hasEnvAdmin()) {
+      res.status(400).json({
+        error:
+          'Das Admin-Konto wird über die Umgebungsvariablen FERROPROXY_ADMIN_EMAIL / FERROPROXY_ADMIN_PASSWORD verwaltet und kann nicht über die Oberfläche geändert werden.',
+      });
+      return;
+    }
+
     const body = req.body as AdminUser & { password?: string };
+    const existing = state.users.find((u) => u.id === req.authUser?.id) || state.users[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Admin-Konto nicht gefunden.' });
+      return;
+    }
+    if (body.id && body.id !== existing.id) {
+      res.status(403).json({ error: 'Es ist nur ein einzelnes Admin-Konto zulässig.' });
+      return;
+    }
+
     const cleanEmail = (body.email || '').trim().toLowerCase();
     const cleanName = (body.name || '').trim();
     if (!cleanName || !cleanEmail.includes('@')) {
@@ -4198,19 +4647,6 @@ function buildApp(): express.Express {
       return;
     }
 
-    const exists = state.users.find((u) => u.id === body.id);
-    const duplicateEmail = state.users.find(
-      (u) => u.email.toLowerCase() === cleanEmail && u.id !== exists?.id
-    );
-    if (duplicateEmail) {
-      res.status(409).json({ error: `Ein Admin-Konto mit der E-Mail „${cleanEmail}“ existiert bereits.` });
-      return;
-    }
-
-    if (!exists && (!body.password || body.password.length < 8)) {
-      res.status(400).json({ error: 'Für neue Admin-Konten ist ein Passwort mit mindestens 8 Zeichen erforderlich.' });
-      return;
-    }
     if (body.password && body.password.length > 0 && body.password.length < 8) {
       res.status(400).json({ error: 'Das Passwort muss mindestens 8 Zeichen lang sein.' });
       return;
@@ -4220,29 +4656,22 @@ function buildApp(): express.Express {
       ? body.allowedIps.map((ip) => String(ip).trim()).filter(Boolean)
       : [];
     const clientIp = req.clientIpNormalized || '127.0.0.1';
-    if (exists && req.authUser?.id === exists.id) {
-      if (body.enabled === false) {
-        res.status(400).json({ error: 'Das aktuell angemeldete Admin-Konto kann nicht selbst deaktiviert werden.' });
-        return;
-      }
-      if (cleanAllowedIps.length > 0 && !ipAllowedByList(clientIp, cleanAllowedIps, false)) {
-        res.status(400).json({
-          error: `Schutz vor Aussperrung: Ihre aktuelle IP (${clientIp}) fehlt in den erlaubten IPs Ihres eigenen Kontos.`,
-        });
-        return;
-      }
+    if (cleanAllowedIps.length > 0 && !ipAllowedByList(clientIp, cleanAllowedIps, false)) {
+      res.status(400).json({
+        error: `Schutz vor Aussperrung: Ihre aktuelle IP (${clientIp}) fehlt in den erlaubten IPs Ihres Admin-Kontos.`,
+      });
+      return;
     }
 
-    const nextUserId = exists ? exists.id : body.id || `usr-${Date.now()}`;
-    const existing2fa = getUser2faMeta(nextUserId);
+    const existing2fa = getUser2faMeta(existing.id);
     const nextUser: AdminUser = {
-      id: nextUserId,
+      id: existing.id,
       name: cleanName,
       email: cleanEmail,
-      enabled: body.enabled !== false,
+      enabled: true,
       allowedIps: cleanAllowedIps,
-      createdAt: exists ? exists.createdAt : new Date().toISOString().slice(0, 10),
-      lastLoginAt: exists?.lastLoginAt,
+      createdAt: existing.createdAt,
+      lastLoginAt: existing.lastLoginAt,
       ...existing2fa,
     };
 
@@ -4250,70 +4679,27 @@ function buildApp(): express.Express {
       passwordStore.set(nextUser.id, hashPasswordScrypt(body.password));
     }
 
-    state.users = exists
-      ? state.users.map((u) => (u.id === nextUser.id ? nextUser : u))
-      : [nextUser, ...state.users];
+    state.users = [nextUser];
 
     appendAudit(
-      req.authUser!.email,
+      nextUser.email,
       req.clientIpNormalized || '127.0.0.1',
-      exists ? 'Admin-Konto aktualisiert' : 'Admin-Konto angelegt',
+      'Admin-Konto aktualisiert',
       'Benutzer',
       nextUser.email
     );
     res.json(state);
   });
 
-  app.post('/api/v1/users/:id/reset-2fa', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    const { id } = req.params;
-    if (req.authUser?.id === id) {
-      res.status(400).json({
-        error: 'Bitte deaktivieren Sie Ihre eigene 2FA direkt im Tab „2FA (App & USB-Key)“.',
-      });
-      return;
-    }
-    const target = state.users.find((u) => u.id === id);
-    if (!target) {
-      res.status(404).json({ error: 'Admin-Konto nicht gefunden.' });
-      return;
-    }
-    totpStore.delete(id);
-    pendingTotpStore.delete(id);
-    webauthnStore.delete(id);
-    syncUser2faMeta(id);
-
-    appendAudit(
-      req.authUser!.email,
-      req.clientIpNormalized || '127.0.0.1',
-      '2FA für Admin-Konto zurückgesetzt',
-      'Sicherheit',
-      target.email
-    );
-    res.json(state);
+  app.post('/api/v1/users/:id/reset-2fa', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
+    res.status(400).json({
+      error:
+        'Im Einzel-Admin-Modus wird 2FA direkt im Tab „2FA (App & USB-Key)“ oder im Notfall per FERROPROXY_DISABLE_2FA verwaltet.',
+    });
   });
 
-  app.delete('/api/v1/users/:id', requireAdminAuth, (req: AuthedRequest, res: Response) => {
-    const { id } = req.params;
-    if (req.authUser?.id === id) {
-      res.status(400).json({ error: 'Das aktuell angemeldete Admin-Konto kann nicht selbst gelöscht werden.' });
-      return;
-    }
-    const target = state.users.find((u) => u.id === id);
-    state.users = state.users.filter((u) => u.id !== id);
-    passwordStore.delete(id);
-    totpStore.delete(id);
-    pendingTotpStore.delete(id);
-    webauthnStore.delete(id);
-    if (target) {
-      appendAudit(
-        req.authUser!.email,
-        req.clientIpNormalized || '127.0.0.1',
-        'Admin-Konto gelöscht',
-        'Benutzer',
-        target.email
-      );
-    }
-    res.json(state);
+  app.delete('/api/v1/users/:id', requireAdminAuth, (_req: AuthedRequest, res: Response) => {
+    res.status(400).json({ error: 'Das einzige Admin-Konto kann nicht gelöscht werden.' });
   });
 
   app.put('/api/v1/admin-security', requireAdminAuth, (req: AuthedRequest, res: Response) => {
@@ -4338,6 +4724,7 @@ function buildApp(): express.Express {
     }
 
     state.adminSecurity = {
+      ...state.adminSecurity,
       enforceIpAllowlist: Boolean(nextSec.enforceIpAllowlist),
       allowedCidrs: cleanCidrs,
       sessionTtlHours: Math.min(168, Math.max(1, Number(nextSec.sessionTtlHours) || 12)),
@@ -4354,6 +4741,137 @@ function buildApp(): express.Express {
       `${state.adminSecurity.enforceIpAllowlist ? `IP-Allowlist (${cleanCidrs.length})` : 'IP-Allowlist aus'} · 2FA-Pflicht: ${state.adminSecurity.require2fa ? 'Aktiv' : 'Optional'}`
     );
     res.json(state);
+  });
+
+  app.put('/api/v1/admin-sso', requireAdminAuth, (req: AuthedRequest, res: Response) => {
+    const body = (req.body || {}) as Partial<AdminSsoConfig>;
+    const enabled = Boolean(body.enabled);
+    const providerName = (body.providerName || 'SSO').trim().slice(0, 60) || 'SSO';
+    const issuerUrl = (body.issuerUrl || '').trim();
+    const clientId = (body.clientId || '').trim();
+    const clientSecretEnv = (body.clientSecretEnv || '').trim();
+    const rawClientSecret = typeof body.clientSecret === 'string' ? body.clientSecret.trim() : '';
+    const clearClientSecret = Boolean(body.clearClientSecret);
+    const groupsClaim = (body.groupsClaim || 'groups').trim() || 'groups';
+    const publicBaseUrl = (body.publicBaseUrl || '').trim().replace(/\/+$/, '');
+    const scopes = Array.isArray(body.scopes)
+      ? body.scopes.map((s) => String(s).trim()).filter(Boolean)
+      : ['openid', 'profile', 'email', 'groups'];
+    const allowedGroups = Array.isArray(body.allowedGroups)
+      ? body.allowedGroups.map((g) => String(g).trim()).filter(Boolean)
+      : [];
+    const allowedEmails = Array.isArray(body.allowedEmails)
+      ? body.allowedEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const allowAllAuthenticated = Boolean(body.allowAllAuthenticated);
+
+    const isHttpUrl = (val: string): boolean => {
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    };
+
+    if (enabled && !isHttpUrl(issuerUrl)) {
+      res.status(400).json({ error: 'Bitte eine gültige OIDC Issuer-URL (https://…) angeben.' });
+      return;
+    }
+    if (issuerUrl && !isHttpUrl(issuerUrl)) {
+      res.status(400).json({ error: 'Die OIDC Issuer-URL muss mit http:// oder https:// beginnen.' });
+      return;
+    }
+    if (enabled && !clientId) {
+      res.status(400).json({ error: 'Bitte eine OIDC Client-ID angeben.' });
+      return;
+    }
+    if (publicBaseUrl && !isHttpUrl(publicBaseUrl)) {
+      res.status(400).json({
+        error: 'Die optionale öffentliche Admin-URL muss mit http:// oder https:// beginnen.',
+      });
+      return;
+    }
+    if (clientSecretEnv && !/^[A-Z][A-Z0-9_]*$/.test(clientSecretEnv)) {
+      res.status(400).json({
+        error:
+          'Die optionale Fallback-Umgebungsvariable darf nur Großbuchstaben, Ziffern und Unterstriche enthalten (z. B. FERROPROXY_ADMIN_OIDC_SECRET).',
+      });
+      return;
+    }
+    if (rawClientSecret.length > 4096) {
+      res.status(400).json({ error: 'Das OIDC Client-Secret überschreitet die maximale Länge.' });
+      return;
+    }
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(groupsClaim)) {
+      res.status(400).json({
+        error: 'Ungültiger Gruppen-Claim (erlaubt sind Buchstaben, Ziffern, Punkt, Bindestrich und Unterstrich).',
+      });
+      return;
+    }
+    if (enabled && !allowAllAuthenticated && allowedGroups.length === 0 && allowedEmails.length === 0) {
+      res.status(400).json({
+        error:
+          'Bitte mindestens eine berechtigte SSO-Gruppe oder E-Mail angeben — oder explizit „Alle authentifizierten Benutzer dieses Clients erlauben“ aktivieren.',
+      });
+      return;
+    }
+
+    if (rawClientSecret.length > 0) {
+      adminSsoClientSecret = encryptAdminSsoClientSecret(rawClientSecret);
+    } else if (clearClientSecret) {
+      adminSsoClientSecret = null;
+    }
+
+    state.adminSecurity = {
+      ...state.adminSecurity,
+      sso: {
+        enabled,
+        providerName,
+        issuerUrl,
+        clientId,
+        hasStoredClientSecret: Boolean(adminSsoClientSecret),
+        clientSecretEnv: clientSecretEnv || undefined,
+        scopes: scopes.length > 0 ? scopes : ['openid', 'profile', 'email', 'groups'],
+        groupsClaim,
+        allowedGroups,
+        allowedEmails,
+        allowAllAuthenticated,
+        publicBaseUrl: publicBaseUrl || undefined,
+      },
+    };
+
+    appendAudit(
+      req.authUser!.email,
+      req.clientIpNormalized || '127.0.0.1',
+      enabled ? `Admin-SSO aktiviert (${providerName})` : 'Admin-SSO aktualisiert (deaktiviert)',
+      'Sicherheit',
+      issuerUrl || providerName
+    );
+    res.json(state);
+  });
+
+  app.post('/api/v1/admin-sso/test', requireAdminAuth, async (req: AuthedRequest, res: Response) => {
+    const issuerUrl = String((req.body as { issuerUrl?: string })?.issuerUrl || '').trim();
+    if (!issuerUrl) {
+      res.status(400).json({ error: 'Bitte zuerst eine OIDC Issuer-URL eingeben.' });
+      return;
+    }
+    try {
+      const discovery = await ssoService.discoverOidc(issuerUrl);
+      res.json({
+        ok: true,
+        issuer: discovery.issuer,
+        authorizationEndpoint: discovery.authorization_endpoint,
+        tokenEndpoint: discovery.token_endpoint,
+        jwksUri: discovery.jwks_uri,
+        userinfoEndpoint: discovery.userinfo_endpoint || null,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'OIDC Discovery fehlgeschlagen.',
+      });
+    }
   });
 
   app.post('/api/v1/reset', requireAdminAuth, (req: AuthedRequest, res: Response) => {

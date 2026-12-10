@@ -44,10 +44,8 @@ export interface SaveCertSyncSourcePayload {
   name: string;
   baseUrl: string;
   token?: string;
-  tokenEnv: string;
   domainFilter: string[];
   syncIntervalMins: number;
-  targetDir: string;
   allowSelfSignedTls: boolean;
   enabled: boolean;
 }
@@ -169,10 +167,8 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
   const [srcName, setSrcName] = useState('');
   const [srcBaseUrl, setSrcBaseUrl] = useState('');
   const [srcToken, setSrcToken] = useState('');
-  const [srcTokenEnv, setSrcTokenEnv] = useState('FERROPROXY_CERT_SYNC_TOKEN');
   const [srcDomainFilter, setSrcDomainFilter] = useState('');
   const [srcIntervalMins, setSrcIntervalMins] = useState('60');
-  const [srcTargetDir, setSrcTargetDir] = useState('/data/certs/synced');
   const [srcAllowSelfSigned, setSrcAllowSelfSigned] = useState(false);
   const [srcError, setSrcError] = useState<string | null>(null);
   const [runningSyncId, setRunningSyncId] = useState<string | null>(null);
@@ -368,20 +364,16 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
       setSrcName(existing.name);
       setSrcBaseUrl(existing.baseUrl);
       setSrcToken('');
-      setSrcTokenEnv(existing.tokenEnv);
       setSrcDomainFilter(existing.domainFilter.join(', '));
       setSrcIntervalMins(String(existing.syncIntervalMins));
-      setSrcTargetDir(existing.targetDir);
       setSrcAllowSelfSigned(existing.allowSelfSignedTls);
     } else {
       setEditingSourceId(null);
       setSrcName('');
       setSrcBaseUrl('');
       setSrcToken(createdPlaintextToken || '');
-      setSrcTokenEnv('FERROPROXY_CERT_SYNC_TOKEN');
       setSrcDomainFilter('');
       setSrcIntervalMins('60');
-      setSrcTargetDir('/data/certs/synced');
       setSrcAllowSelfSigned(false);
     }
     setSrcError(null);
@@ -400,10 +392,8 @@ export const CertificatesView: React.FC<CertificatesViewProps> = ({
       name: srcName.trim(),
       baseUrl: srcBaseUrl.trim(),
       token: srcToken.trim() || undefined,
-      tokenEnv: srcTokenEnv.trim().toUpperCase() || 'FERROPROXY_CERT_SYNC_TOKEN',
       domainFilter,
       syncIntervalMins: Math.max(5, Number(srcIntervalMins) || 60),
-      targetDir: srcTargetDir.trim() || '/data/certs/synced',
       allowSelfSignedTls: srcAllowSelfSigned,
       enabled: true,
     });
@@ -1128,15 +1118,13 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                           </code>
                         </span>
                         <span>
-                          Zielpfad:{' '}
-                          <code className="font-mono text-slate-700 dark:text-slate-300">{src.targetDir}</code>
+                          Speicher:{' '}
+                          <span className="text-slate-700 dark:text-slate-300">
+                            Interner Zertifikatsspeicher
+                          </span>
                         </span>
                         <span>
-                          Env (Rust/Docker):{' '}
-                          <code className="font-mono text-slate-700 dark:text-slate-300">{src.tokenEnv}</code>
-                        </span>
-                        <span>
-                          Token:{' '}
+                          API-Token:{' '}
                           <strong
                             className={
                               src.hasToken
@@ -1144,7 +1132,7 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                                 : 'text-amber-700 dark:text-amber-400 font-medium'
                             }
                           >
-                            {src.hasToken ? 'Hinterlegt' : 'Nur Env-Variable'}
+                            {src.hasToken ? 'Verschlüsselt hinterlegt' : 'Fehlt'}
                           </strong>
                         </span>
                       </div>
@@ -1620,35 +1608,36 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
 
               <label className="block">
                 <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Zertifikats-API-Token (für Live-Sync)
+                  Zertifikats-API-Token
                 </span>
                 <input
                   type="password"
-                  autoComplete="off"
+                  autoComplete="new-password"
+                  required={!editingSourceId}
                   value={srcToken}
                   onChange={(e) => setSrcToken(e.target.value)}
                   placeholder={
                     editingSourceId
-                      ? 'Leer lassen, um gespeichertes Token beizubehalten'
+                      ? '•••••••• (verschlüsselt hinterlegt – leer lassen = unverändert)'
                       : 'fp_cert_...'
                   }
                   className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                 />
                 <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Wird ausschließlich im Server-Speicher gehalten und niemals in <code className="font-mono">ferroproxy.toml</code> geschrieben.
+                  Wird verschlüsselt (AES-256-GCM) auf dem Server gespeichert. Abgeholte Zertifikate landen automatisch im zentralen FerroProxy-Zertifikatsspeicher.
                 </span>
               </label>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
                   <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    Env-Variable (Rust / Docker)
+                    Domain-Filter (optional)
                   </span>
                   <input
                     type="text"
-                    value={srcTokenEnv}
-                    onChange={(e) => setSrcTokenEnv(e.target.value)}
-                    placeholder="FERROPROXY_CERT_SYNC_TOKEN"
+                    value={srcDomainFilter}
+                    onChange={(e) => setSrcDomainFilter(e.target.value)}
+                    placeholder="leer = alle freigegebenen"
                     className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </label>
@@ -1666,31 +1655,6 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                   />
                 </label>
               </div>
-
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Domain-Filter (optional, kommagetrennt — leer = alle freigegebenen)
-                </span>
-                <input
-                  type="text"
-                  value={srcDomainFilter}
-                  onChange={(e) => setSrcDomainFilter(e.target.value)}
-                  placeholder="z. B. *.meinedomain.de, app.meinedomain.de"
-                  className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
-                />
-              </label>
-
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Lokales Zielverzeichnis für synchronisierte PEM-Dateien
-                </span>
-                <input
-                  type="text"
-                  value={srcTargetDir}
-                  onChange={(e) => setSrcTargetDir(e.target.value)}
-                  className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
-                />
-              </label>
 
               <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input

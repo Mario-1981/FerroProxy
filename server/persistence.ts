@@ -25,11 +25,12 @@ export interface PersistedAuthData {
   >;
   webauthn: Array<[string, unknown[]]>;
   certPems: Array<[string, { fullchainPem: string; privkeyPem: string; etag: string }]>;
-  certSyncTokens: Array<[string, string]>;
+  certSyncTokens: Array<[string, EncryptedSecretEnvelope | string]>;
   certDnsTokens?: Array<[string, string]>;
   geoipMaxMind?: { accountId: string; licenseKey: string } | null;
   crowdsecApiKey?: string | null;
   oidcClientSecrets?: Array<[string, EncryptedSecretEnvelope]>;
+  adminSsoClientSecret?: EncryptedSecretEnvelope | null;
 }
 
 export type LoadResult<T> =

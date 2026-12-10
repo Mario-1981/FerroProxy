@@ -1,21 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Copy,
-  Edit3,
+  Globe,
   KeyRound,
-  Plus,
+  RefreshCw,
   Shield,
   ShieldAlert,
   ShieldCheck,
-  ShieldOff,
   Smartphone,
   Terminal,
   Trash2,
-  Users,
-  X,
+  User,
 } from 'lucide-react';
-import type { AdminSecurityConfig, AdminUser, ProxyState } from '../types/proxy';
+import type {
+  AdminSecurityConfig,
+  AdminSsoConfig,
+  AdminUser,
+  ProxyState,
+} from '../types/proxy';
 import {
   isWebAuthnSupported,
   mapWebAuthnError,
@@ -24,16 +28,14 @@ import {
 } from '../utils/webauthn';
 
 interface UsersAccessControlViewProps {
-  users: AdminUser[];
   currentUser: AdminUser;
   adminSecurity: AdminSecurityConfig;
   clientIp: string;
   authToken: string;
   twoFaEmergencyDisabled?: boolean;
   onSaveUser: (user: AdminUser & { password?: string }) => Promise<string | null>;
-  onDeleteUser: (id: string) => Promise<string | null>;
-  onResetUser2fa: (id: string) => Promise<string | null>;
   onSaveAdminSecurity: (sec: AdminSecurityConfig) => Promise<string | null>;
+  onSaveAdminSso: (sso: AdminSsoConfig) => Promise<string | null>;
   onSyncAuthState: (
     nextState: ProxyState,
     nextUser?: AdminUser,
@@ -42,39 +44,35 @@ interface UsersAccessControlViewProps {
   ) => void;
 }
 
-const emptyAdmin = (): AdminUser & { password: string } => ({
-  id: `admin-${Date.now()}`,
-  name: '',
-  email: '',
-  enabled: true,
-  allowedIps: [],
-  createdAt: new Date().toISOString().slice(0, 10),
-  password: '',
-  totpEnabled: false,
-  backupCodesRemaining: 0,
-  securityKeys: [],
-});
-
 export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
-  users,
   currentUser,
   adminSecurity,
   clientIp,
   authToken,
   twoFaEmergencyDisabled = false,
   onSaveUser,
-  onDeleteUser,
-  onResetUser2fa,
   onSaveAdminSecurity,
+  onSaveAdminSso,
   onSyncAuthState,
 }) => {
-  const [tab, setTab] = useState<'admins' | '2fa' | 'ip-security'>(
-    twoFaEmergencyDisabled ? '2fa' : 'admins'
+  const [tab, setTab] = useState<'admin' | 'sso' | '2fa' | 'ip-security'>(
+    twoFaEmergencyDisabled ? '2fa' : 'admin'
   );
   const [copiedEmergencyCmd, setCopiedEmergencyCmd] = useState(false);
-  const [editing, setEditing] = useState<(AdminUser & { password: string }) | null>(null);
-  const [allowedIpsInput, setAllowedIpsInput] = useState('');
-  const [modalError, setModalError] = useState<string | null>(null);
+
+  // Single-admin profile form state
+  const [adminName, setAdminName] = useState(currentUser.name);
+  const [adminEmail, setAdminEmail] = useState(currentUser.email);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [allowedIpsInput, setAllowedIpsInput] = useState(currentUser.allowedIps.join(', '));
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+
+  useEffect(() => {
+    setAdminName(currentUser.name);
+    setAdminEmail(currentUser.email);
+    setAllowedIpsInput(currentUser.allowedIps.join(', '));
+  }, [currentUser.id, currentUser.name, currentUser.email, currentUser.allowedIps]);
 
   // Admin IP & 2FA Policy form state
   const [enforceIp, setEnforceIp] = useState(adminSecurity.enforceIpAllowlist);
@@ -100,47 +98,239 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
   const [showDisableTotp, setShowDisableTotp] = useState(false);
   const [disablePassword, setDisablePassword] = useState('');
 
+  // Admin-SSO (OIDC) form state
+  const currentSso = adminSecurity.sso;
+  const [ssoEnabled, setSsoEnabled] = useState(Boolean(currentSso?.enabled));
+  const [ssoProviderName, setSsoProviderName] = useState(currentSso?.providerName || 'SSO');
+  const [ssoIssuerUrl, setSsoIssuerUrl] = useState(currentSso?.issuerUrl || '');
+  const [ssoClientId, setSsoClientId] = useState(currentSso?.clientId || '');
+  const [ssoSecretDraft, setSsoSecretDraft] = useState('');
+  const [ssoClearSecret, setSsoClearSecret] = useState(false);
+  const [ssoClientSecretEnv, setSsoClientSecretEnv] = useState(currentSso?.clientSecretEnv || '');
+  const [ssoScopesText, setSsoScopesText] = useState(
+    (currentSso?.scopes && currentSso.scopes.length > 0
+      ? currentSso.scopes
+      : ['openid', 'profile', 'email', 'groups']
+    ).join(' ')
+  );
+  const [ssoGroupsClaim, setSsoGroupsClaim] = useState(currentSso?.groupsClaim || 'groups');
+  const [ssoAllowedGroupsText, setSsoAllowedGroupsText] = useState(
+    (currentSso?.allowedGroups || []).join(', ')
+  );
+  const [ssoAllowedEmailsText, setSsoAllowedEmailsText] = useState(
+    (currentSso?.allowedEmails || []).join(', ')
+  );
+  const [ssoAllowAll, setSsoAllowAll] = useState(Boolean(currentSso?.allowAllAuthenticated));
+  const [ssoPublicBaseUrl, setSsoPublicBaseUrl] = useState(currentSso?.publicBaseUrl || '');
+  const [ssoError, setSsoError] = useState<string | null>(null);
+  const [ssoBusy, setSsoBusy] = useState(false);
+  const [ssoTesting, setSsoTesting] = useState(false);
+  const [ssoTestResult, setSsoTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    details?: string;
+  } | null>(null);
+  const [copiedCallbackUrl, setCopiedCallbackUrl] = useState(false);
+
+  useEffect(() => {
+    const s = adminSecurity.sso;
+    setSsoEnabled(Boolean(s?.enabled));
+    setSsoProviderName(s?.providerName || 'SSO');
+    setSsoIssuerUrl(s?.issuerUrl || '');
+    setSsoClientId(s?.clientId || '');
+    setSsoClientSecretEnv(s?.clientSecretEnv || '');
+    setSsoScopesText(
+      (s?.scopes && s.scopes.length > 0 ? s.scopes : ['openid', 'profile', 'email', 'groups']).join(
+        ' '
+      )
+    );
+    setSsoGroupsClaim(s?.groupsClaim || 'groups');
+    setSsoAllowedGroupsText((s?.allowedGroups || []).join(', '));
+    setSsoAllowedEmailsText((s?.allowedEmails || []).join(', '));
+    setSsoAllowAll(Boolean(s?.allowAllAuthenticated));
+    setSsoPublicBaseUrl(s?.publicBaseUrl || '');
+  }, [adminSecurity.sso]);
+
   // WebAuthn USB Security Key state
   const [keyName, setKeyName] = useState('YubiKey 5C NFC');
   const [keyAttachment, setKeyAttachment] = useState<'cross-platform' | 'any'>('cross-platform');
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
 
+  const isEnvAdmin = currentUser.id === 'usr-env-admin';
   const currentKeys = currentUser.securityKeys || [];
   const currentHas2fa = Boolean(currentUser.totpEnabled || currentKeys.length > 0);
+  const twoFaParts = [
+    ...(currentUser.totpEnabled ? ['App (TOTP)'] : []),
+    ...(currentKeys.length > 0 ? [`USB (${currentKeys.length})`] : []),
+  ];
 
-  const openEditor = (user?: AdminUser) => {
-    const target = user
-      ? {
-          ...user,
-          allowedIps: [...user.allowedIps],
-          password: '',
-        }
-      : emptyAdmin();
-    setEditing(target);
-    setAllowedIpsInput(target.allowedIps.join(', '));
-    setModalError(null);
+  const effectiveCallbackBase =
+    ssoPublicBaseUrl.trim().replace(/\/+$/, '') ||
+    (typeof window !== 'undefined' ? window.location.origin : '');
+  const ssoCallbackUrl = `${effectiveCallbackBase}/api/v1/auth/sso/callback`;
+
+  const applySsoPreset = (preset: 'authentik' | 'keycloak' | 'authelia' | 'pocketid' | 'entra') => {
+    setSsoTestResult(null);
+    setSsoError(null);
+    if (preset === 'authentik') {
+      setSsoProviderName('Authentik');
+      setSsoGroupsClaim('groups');
+      setSsoScopesText('openid profile email groups');
+      if (!ssoIssuerUrl.trim()) {
+        setSsoIssuerUrl('https://auth.meinedomain.de/application/o/ferroproxy/');
+      }
+    } else if (preset === 'keycloak') {
+      setSsoProviderName('Keycloak');
+      setSsoGroupsClaim('realm_access.roles');
+      setSsoScopesText('openid profile email');
+      if (!ssoIssuerUrl.trim()) {
+        setSsoIssuerUrl('https://sso.meinedomain.de/realms/master');
+      }
+    } else if (preset === 'authelia') {
+      setSsoProviderName('Authelia');
+      setSsoGroupsClaim('groups');
+      setSsoScopesText('openid profile email groups');
+      if (!ssoIssuerUrl.trim()) {
+        setSsoIssuerUrl('https://auth.meinedomain.de');
+      }
+    } else if (preset === 'pocketid') {
+      setSsoProviderName('Pocket ID');
+      setSsoGroupsClaim('groups');
+      setSsoScopesText('openid profile email groups');
+      if (!ssoIssuerUrl.trim()) {
+        setSsoIssuerUrl('https://id.meinedomain.de');
+      }
+    } else {
+      setSsoProviderName('Microsoft Entra ID');
+      setSsoGroupsClaim('groups');
+      setSsoScopesText('openid profile email');
+      if (!ssoIssuerUrl.trim()) {
+        setSsoIssuerUrl('https://login.microsoftonline.com/<TENANT-ID>/v2.0');
+      }
+    }
   };
 
-  const handleSaveUserSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editing) return;
-    setModalError(null);
-    const allowedIps = allowedIpsInput
-      .split(/[\s,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const err = await onSaveUser({
-      ...editing,
-      allowedIps,
-      password: editing.password.trim() || undefined,
-    });
-    if (err) {
-      setModalError(err);
+  const handleTestSsoDiscovery = async () => {
+    setSsoTestResult(null);
+    setSsoError(null);
+    const trimmedIssuer = ssoIssuerUrl.trim();
+    if (!trimmedIssuer) {
+      setSsoTestResult({ ok: false, message: 'Bitte zuerst eine OIDC Issuer-URL eingeben.' });
       return;
     }
-    setEditing(null);
+    setSsoTesting(true);
+    try {
+      const res = await fetch('/api/v1/admin-sso/test', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FerroProxy',
+        },
+        body: JSON.stringify({ issuerUrl: trimmedIssuer }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        issuer?: string;
+        authorizationEndpoint?: string;
+        tokenEndpoint?: string;
+        jwksUri?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setSsoTestResult({
+          ok: false,
+          message: data.error || 'OIDC Discovery fehlgeschlagen.',
+        });
+        return;
+      }
+      setSsoTestResult({
+        ok: true,
+        message: `OIDC Discovery erfolgreich (${data.issuer})`,
+        details: `Auth: ${data.authorizationEndpoint} · JWKS: ${data.jwksUri}`,
+      });
+    } catch {
+      setSsoTestResult({
+        ok: false,
+        message: 'Verbindung zum FerroProxy-Server fehlgeschlagen.',
+      });
+    } finally {
+      setSsoTesting(false);
+    }
+  };
+
+  const handleSaveAdminSsoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSsoError(null);
+    setSsoBusy(true);
+    try {
+      const scopes = ssoScopesText
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allowedGroups = ssoAllowedGroupsText
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allowedEmails = ssoAllowedEmailsText
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const err = await onSaveAdminSso({
+        enabled: ssoEnabled,
+        providerName: ssoProviderName.trim() || 'SSO',
+        issuerUrl: ssoIssuerUrl.trim(),
+        clientId: ssoClientId.trim(),
+        hasStoredClientSecret: Boolean(adminSecurity.sso?.hasStoredClientSecret),
+        clientSecret: ssoSecretDraft.trim() || undefined,
+        clearClientSecret: ssoClearSecret || undefined,
+        clientSecretEnv: ssoClientSecretEnv.trim() || undefined,
+        scopes: scopes.length > 0 ? scopes : ['openid', 'profile', 'email', 'groups'],
+        groupsClaim: ssoGroupsClaim.trim() || 'groups',
+        allowedGroups,
+        allowedEmails,
+        allowAllAuthenticated: ssoAllowAll,
+        publicBaseUrl: ssoPublicBaseUrl.trim() || undefined,
+      });
+      if (err) {
+        setSsoError(err);
+        return;
+      }
+      setSsoSecretDraft('');
+      setSsoClearSecret(false);
+    } finally {
+      setSsoBusy(false);
+    }
+  };
+
+  const handleSaveProfileSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileError(null);
+    setProfileBusy(true);
+    try {
+      const allowedIps = allowedIpsInput
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const err = await onSaveUser({
+        ...currentUser,
+        name: adminName.trim(),
+        email: adminEmail.trim(),
+        enabled: true,
+        allowedIps,
+        password: adminPassword.trim() || undefined,
+      });
+      if (err) {
+        setProfileError(err);
+        return;
+      }
+      setAdminPassword('');
+    } finally {
+      setProfileBusy(false);
+    }
   };
 
   const addCidr = () => {
@@ -413,15 +603,26 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
           <button
-            onClick={() => setTab('admins')}
+            onClick={() => setTab('admin')}
             className={`inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              tab === 'admins'
+              tab === 'admin'
                 ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <Users className="w-3.5 h-3.5" />
-            Admin-Konten ({users.length})
+            <User className="w-3.5 h-3.5" />
+            Admin-Konto
+          </button>
+          <button
+            onClick={() => setTab('sso')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              tab === 'sso'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            Admin-SSO (OIDC)
           </button>
           <button
             onClick={() => setTab('2fa')}
@@ -446,139 +647,513 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
             Admin-IP-Ebene & Sitzungen
           </button>
         </div>
-
-        {tab === 'admins' && (
-          <button
-            onClick={() => openEditor()}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            Admin hinzufügen
-          </button>
-        )}
       </div>
 
-      {/* TAB 1: ADMIN ACCOUNTS */}
-      {tab === 'admins' && (
-        <div className="space-y-4">
+      {/* TAB 1: SINGLE ADMIN ACCOUNT */}
+      {tab === 'admin' && (
+        <div className="max-w-2xl space-y-5">
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Verwalten Sie einen oder mehrere gleichberechtigte Admin-Zugänge — ohne Gruppen oder
-            komplexe Rollenmatrizen. Jedes Konto lässt sich zusätzlich per Authenticator-App (TOTP),
-            USB-Sicherheitsschlüssel (FIDO2) und IP/CIDR-Regeln absichern.
+            FerroProxy läuft im Einzel-Admin-Modus mit genau einem Administrator-Konto. Zugangsdaten,
+            Zwei-Faktor-Schutz (App & USB-Key) und IP-Einschränkungen lassen sich zentral hier verwalten.
           </p>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
-                    <th className="py-3 px-5">Administrator</th>
-                    <th className="py-3 px-4">2FA-Schutz</th>
-                    <th className="py-3 px-4">IP-Einschränkung (Kontoebene)</th>
-                    <th className="py-3 px-4">Erstellt / Letzter Login</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-5 text-right">Aktionen</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm">
-                  {users.map((user) => {
-                    const isSelf = user.id === currentUser.id;
-                    const keyCount = user.securityKeys?.length || 0;
-                    const hasTotp = Boolean(user.totpEnabled);
-                    const hasAny2fa = hasTotp || keyCount > 0;
-                    const twoFaParts = [
-                      ...(hasTotp ? ['App (TOTP)'] : []),
-                      ...(keyCount > 0 ? [`USB (${keyCount})`] : []),
-                    ];
-                    return (
-                      <tr
-                        key={user.id}
-                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <td className="py-3.5 px-5">
-                          <div className="font-medium text-slate-900 dark:text-slate-100">
-                            {user.name} {isSelf ? '(Sie)' : ''}
-                          </div>
-                          <div className="font-mono text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                            {user.email}
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-4 text-xs whitespace-nowrap">
-                          {hasAny2fa ? (
-                            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
-                              <ShieldCheck className="w-3.5 h-3.5" />
-                              {twoFaParts.join(' · ')}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => isSelf && setTab('2fa')}
-                              className={`text-slate-400 dark:text-slate-500 ${
-                                isSelf ? 'hover:text-orange-700 dark:hover:text-orange-400 underline' : ''
-                              }`}
-                            >
-                              {isSelf ? 'Einrichten' : 'Aus'}
-                            </button>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-xs text-slate-600 dark:text-slate-400">
-                          {user.allowedIps.length === 0
-                            ? 'Alle (globale Admin-IP-Regel gilt)'
-                            : user.allowedIps.join(', ')}
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                          {user.createdAt}
-                          {user.lastLoginAt ? ` · Login ${user.lastLoginAt}` : ''}
-                        </td>
-                        <td className="py-3.5 px-4 text-xs font-medium whitespace-nowrap">
-                          <span
-                            className={
-                              user.enabled
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-red-700 dark:text-red-400'
-                            }
-                          >
-                            {user.enabled ? 'Aktiv' : 'Deaktiviert'}
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            {!isSelf && hasAny2fa && (
-                              <button
-                                onClick={() => void onResetUser2fa(user.id)}
-                                title="2FA für dieses Konto zurücksetzen (Notfall-Wiederherstellung)"
-                                aria-label={`2FA für ${user.email} zurücksetzen`}
-                                className="p-2 text-slate-500 hover:text-amber-700 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md"
-                              >
-                                <ShieldOff className="w-4 h-4" />
-                              </button>
-                            )}
-                            <button
-                              onClick={() => openEditor(user)}
-                              aria-label={`${user.email} bearbeiten`}
-                              className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md"
-                            >
-                              <Edit3 className="w-4 h-4" />
-                            </button>
-                            {!isSelf && (
-                              <button
-                                onClick={() => void onDeleteUser(user.id)}
-                                aria-label={`${user.email} löschen`}
-                                className="p-2 text-slate-500 hover:text-red-700 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-md"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {currentUser.name}
+                </h2>
+                <p className="font-mono text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {currentUser.email}
+                </p>
+                <p className="font-mono text-[11px] text-slate-400 dark:text-slate-500 mt-1 tabular-nums">
+                  Erstellt {currentUser.createdAt}
+                  {currentUser.lastLoginAt ? ` · Letzter Login ${currentUser.lastLoginAt}` : ''}
+                </p>
+              </div>
+              <div className="text-xs font-medium">
+                {currentHas2fa ? (
+                  <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+                    <ShieldCheck className="w-4 h-4" />
+                    2FA: {twoFaParts.join(' · ')}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setTab('2fa')}
+                    className="text-orange-700 dark:text-orange-400 hover:underline"
+                  >
+                    2FA einrichten →
+                  </button>
+                )}
+              </div>
             </div>
+
+            {isEnvAdmin ? (
+              <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
+                <p className="font-semibold text-slate-800 dark:text-slate-200">
+                  Verwaltung über Umgebungsvariablen aktiv
+                </p>
+                <p>
+                  E-Mail und Passwort dieses Admin-Kontos werden über{' '}
+                  <code className="font-mono">FERROPROXY_ADMIN_EMAIL</code> und{' '}
+                  <code className="font-mono">FERROPROXY_ADMIN_PASSWORD</code> vorgegeben. 2FA und
+                  IP-Sicherheitsregeln lassen sich weiterhin in den anderen Tabs konfigurieren.
+                </p>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveProfileSubmit} className="space-y-4">
+                {profileError && (
+                  <div
+                    role="alert"
+                    className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg"
+                  >
+                    {profileError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="block">
+                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Name
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={adminName}
+                      onChange={(e) => setAdminName(e.target.value)}
+                      placeholder="Administrator"
+                      className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      E-Mail (Login)
+                    </span>
+                    <input
+                      type="email"
+                      required
+                      value={adminEmail}
+                      onChange={(e) => setAdminEmail(e.target.value)}
+                      placeholder="admin@meinedomain.de"
+                      className="w-full px-3.5 py-2 font-mono text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                  </label>
+                </div>
+
+                <label className="block">
+                  <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Neues Passwort (leer lassen = unverändert, mind. 8 Zeichen)
+                  </span>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Optionale IP / CIDR-Freigaben für dieses Konto (leer = uneingeschränkt)
+                  </span>
+                  <input
+                    type="text"
+                    value={allowedIpsInput}
+                    onChange={(e) => setAllowedIpsInput(e.target.value)}
+                    placeholder="10.8.0.0/24, 192.168.10.0/24"
+                    className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Aktuelle IP: <code className="font-mono">{clientIp}</code> (Aussperrungsschutz prüft
+                    automatisch vor dem Speichern).
+                  </span>
+                </label>
+
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="submit"
+                    disabled={profileBusy}
+                    className="px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 disabled:opacity-60 rounded-lg transition-colors"
+                  >
+                    {profileBusy ? 'Speichert…' : 'Änderungen speichern'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
+      )}
+
+      {/* TAB 2: ADMIN SSO (OIDC) */}
+      {tab === 'sso' && (
+        <form
+          onSubmit={handleSaveAdminSsoSubmit}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6 max-w-3xl"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Admin-Anmeldung über Single Sign-On (OpenID Connect)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                Jeder berechtigte SSO-Benutzer (passende Gruppe oder E-Mail-Regel) wird direkt als
+                das zentrale Admin-Konto (<span className="font-mono">{currentUser.email}</span>)
+                angemeldet. Die tatsächliche SSO-Identität wird im Audit-Log festgehalten; die
+                lokale Passwort-Anmeldung bleibt als Notfall-Zugang erhalten.
+              </p>
+            </div>
+            <span
+              className={`text-xs font-medium whitespace-nowrap ${
+                adminSecurity.sso?.enabled
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-slate-400'
+              }`}
+            >
+              {adminSecurity.sso?.enabled ? 'Aktiv' : 'Inaktiv'}
+            </span>
+          </div>
+
+          {ssoError && (
+            <div
+              role="alert"
+              className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg"
+            >
+              {ssoError}
+            </div>
+          )}
+
+          <label className="flex items-start gap-3 p-3.5 border border-slate-200 dark:border-slate-800 rounded-lg cursor-pointer">
+            <input
+              type="checkbox"
+              checked={ssoEnabled}
+              onChange={(e) => setSsoEnabled(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-orange-700 focus:ring-orange-600"
+            />
+            <span>
+              <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">
+                Admin-SSO per OpenID Connect aktivieren
+              </span>
+              <span className="block text-xs text-slate-500 dark:text-slate-400">
+                Blendet auf der Anmeldeseite die Schaltfläche „Mit {ssoProviderName.trim() || 'SSO'}{' '}
+                anmelden“ ein und nutzt OIDC Authorization Code Flow mit PKCE (S256) sowie
+                JWKS-Signaturprüfung.
+              </span>
+            </span>
+          </label>
+
+          {/* Callback URL to register at IdP */}
+          <div className="p-3.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Redirect / Callback-URI (beim OIDC-Anbieter eintragen)
+              </span>
+              <button
+                type="button"
+                onClick={() => copyText(ssoCallbackUrl, setCopiedCallbackUrl)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-orange-700 dark:text-orange-400 hover:underline shrink-0"
+              >
+                {copiedCallbackUrl ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" /> Kopiert
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" /> Kopieren
+                  </>
+                )}
+              </button>
+            </div>
+            <code className="block font-mono text-xs text-slate-800 dark:text-slate-200 break-all">
+              {ssoCallbackUrl}
+            </code>
+          </div>
+
+          {/* Quick presets */}
+          <div className="space-y-2">
+            <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Schnellvorlage für gängige Identity Provider
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  ['authentik', 'Authentik'],
+                  ['keycloak', 'Keycloak'],
+                  ['authelia', 'Authelia'],
+                  ['pocketid', 'Pocket ID'],
+                  ['entra', 'Entra ID'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => applySsoPreset(key)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Anbietername (auf Login-Button)
+              </span>
+              <input
+                type="text"
+                maxLength={60}
+                value={ssoProviderName}
+                onChange={(e) => setSsoProviderName(e.target.value)}
+                placeholder="z. B. Authentik oder Keycloak"
+                className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+            </label>
+
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                OIDC Client-ID
+              </span>
+              <input
+                type="text"
+                value={ssoClientId}
+                onChange={(e) => setSsoClientId(e.target.value)}
+                placeholder="ferroproxy-admin"
+                className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                OIDC Issuer-URL (für <code className="font-mono">.well-known/openid-configuration</code>)
+              </span>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  value={ssoIssuerUrl}
+                  onChange={(e) => {
+                    setSsoIssuerUrl(e.target.value);
+                    setSsoTestResult(null);
+                  }}
+                  placeholder="https://auth.meinedomain.de/application/o/ferroproxy/"
+                  className="flex-1 px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                />
+                <button
+                  type="button"
+                  disabled={ssoTesting || !ssoIssuerUrl.trim()}
+                  onClick={() => void handleTestSsoDiscovery()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 rounded-lg whitespace-nowrap transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${ssoTesting ? 'animate-spin' : ''}`} />
+                  {ssoTesting ? 'Prüfe…' : 'Discovery testen'}
+                </button>
+              </div>
+            </label>
+
+            {ssoTestResult && (
+              <div
+                className={`p-3 rounded-lg border text-xs ${
+                  ssoTestResult.ok
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-200'
+                    : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-800 dark:text-red-300'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-medium">
+                  {ssoTestResult.ok && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                  <span>{ssoTestResult.message}</span>
+                </div>
+                {ssoTestResult.details && (
+                  <p className="font-mono text-[11px] mt-1 opacity-85 break-all">
+                    {ssoTestResult.details}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Encrypted Client Secret */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="admin-sso-secret"
+                  className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Client-Secret (verschlüsselt gespeichert)
+                </label>
+                {adminSecurity.sso?.hasStoredClientSecret && !ssoClearSecret && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSsoClearSecret(true);
+                      setSsoSecretDraft('');
+                    }}
+                    className="text-[11px] font-medium text-red-700 dark:text-red-400 hover:underline"
+                  >
+                    Entfernen
+                  </button>
+                )}
+              </div>
+              <input
+                id="admin-sso-secret"
+                type="password"
+                autoComplete="new-password"
+                value={ssoSecretDraft}
+                onChange={(e) => {
+                  setSsoSecretDraft(e.target.value);
+                  if (e.target.value) setSsoClearSecret(false);
+                }}
+                placeholder={
+                  adminSecurity.sso?.hasStoredClientSecret && !ssoClearSecret
+                    ? '•••••••• (verschlüsselt hinterlegt – leer = unverändert)'
+                    : 'Optional bei Public PKCE-Client, sonst Secret eingeben'
+                }
+                className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {ssoClearSecret
+                  ? 'Gespeichertes Client-Secret wird beim Speichern entfernt.'
+                  : adminSecurity.sso?.hasStoredClientSecret
+                    ? 'Verschlüsselt (AES-256-GCM) in auth.json abgelegt.'
+                    : 'Wird serverseitig mit AES-256-GCM verschlüsselt gespeichert.'}
+              </p>
+            </div>
+
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Fallback-Umgebungsvariable (optional)
+              </span>
+              <input
+                type="text"
+                value={ssoClientSecretEnv}
+                onChange={(e) => setSsoClientSecretEnv(e.target.value)}
+                placeholder="z. B. FERROPROXY_ADMIN_OIDC_SECRET"
+                className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+              <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                Nur nötig, falls das Secret nicht im Feld links hinterlegt wird.
+              </span>
+            </label>
+          </div>
+
+          {/* Authorization rules */}
+          <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Admin-Berechtigungsregeln (SSO → Admin-Konto)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Legen Sie fest, welche SSO-Benutzer als FerroProxy-Admin zugelassen werden. Trifft
+                eine Gruppe oder E-Mail-Regel zu, erhält der Benutzer eine Admin-Sitzung.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Berechtigte SSO-Gruppen / Rollen (kommagetrennt)
+                </span>
+                <input
+                  type="text"
+                  value={ssoAllowedGroupsText}
+                  onChange={(e) => setSsoAllowedGroupsText(e.target.value)}
+                  placeholder="ferroproxy-admins, infra-ops"
+                  className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                />
+              </label>
+
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Gruppen-Claim im Token / UserInfo
+                </span>
+                <input
+                  type="text"
+                  value={ssoGroupsClaim}
+                  onChange={(e) => setSsoGroupsClaim(e.target.value)}
+                  placeholder="groups oder realm_access.roles"
+                  className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+                />
+              </label>
+            </div>
+
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Berechtigte E-Mail-Adressen oder Domain-Muster (kommagetrennt)
+              </span>
+              <input
+                type="text"
+                value={ssoAllowedEmailsText}
+                onChange={(e) => setSsoAllowedEmailsText(e.target.value)}
+                placeholder="admin@firma.de, *@ops.firma.de"
+                className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+            </label>
+
+            <label className="flex items-start gap-3 p-3.5 border border-slate-200 dark:border-slate-800 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ssoAllowAll}
+                onChange={(e) => setSsoAllowAll(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-orange-700 focus:ring-orange-600"
+              />
+              <span>
+                <span className="block text-xs font-medium text-slate-900 dark:text-slate-100">
+                  Alle authentifizierten Benutzer dieses OIDC-Clients als Admin erlauben
+                </span>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Nur aktivieren, wenn der Identity Provider selbst (z. B. über eine eigene
+                  Applikations-Richtlinie in Authentik/Keycloak) bereits genau auf Admins
+                  beschränkt ist.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          {/* Advanced OIDC fields */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                OIDC Scopes (leerzeichengetrennt)
+              </span>
+              <input
+                type="text"
+                value={ssoScopesText}
+                onChange={(e) => setSsoScopesText(e.target.value)}
+                placeholder="openid profile email groups"
+                className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+            </label>
+
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Optionale öffentliche Admin-URL (für Callback-URI)
+              </span>
+              <input
+                type="url"
+                value={ssoPublicBaseUrl}
+                onChange={(e) => setSsoPublicBaseUrl(e.target.value)}
+                placeholder="https://proxy.meinedomain.de"
+                className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
+              />
+            </label>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={ssoBusy}
+              className="px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 disabled:opacity-60 rounded-lg transition-colors"
+            >
+              {ssoBusy ? 'Speichert…' : 'Admin-SSO speichern'}
+            </button>
+          </div>
+        </form>
       )}
 
       {/* TAB 2: 2FA (AUTHENTICATOR APP & USB SECURITY KEYS) */}
@@ -1018,7 +1593,7 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
 {`# Gezielt nur für Ihr Konto (empfohlen):
 FERROPROXY_DISABLE_2FA=true FERROPROXY_DISABLE_2FA_EMAIL="${currentUser.email}" ./ferroproxy --config ./ferroproxy.toml
 
-# Oder global für alle Admin-Konten (auch für systemd / docker-compose):
+# Für systemd / docker-compose:
 export FERROPROXY_DISABLE_2FA=true`}
             </pre>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1086,12 +1661,12 @@ export FERROPROXY_DISABLE_2FA=true`}
               />
               <span>
                 <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">
-                  2FA-Pflicht für Admin-Konten aktivieren (<code className="font-mono">require_2fa</code>)
+                  2FA-Pflicht für das Admin-Konto aktivieren (<code className="font-mono">require_2fa</code>)
                 </span>
                 <span className="block text-xs text-slate-500 dark:text-slate-400">
-                  Kennzeichnet Admin-Konten ohne Authenticator-App oder USB-Key in der Konsole und
-                  exportiert <code className="font-mono">require_2fa = true</code> in die
-                  Rust-Konfiguration.
+                  Erzwingt eine eingerichtete Authenticator-App oder einen USB-Key für das
+                  Admin-Konto und exportiert <code className="font-mono">require_2fa = true</code> in
+                  die Rust-Konfiguration.
                 </span>
               </span>
             </label>
@@ -1187,123 +1762,6 @@ export FERROPROXY_DISABLE_2FA=true`}
             </button>
           </div>
         </form>
-      )}
-
-      {/* Admin Editor Modal */}
-      {editing && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[1px]">
-          <form
-            onSubmit={handleSaveUserSubmit}
-            className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]"
-          >
-            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                {users.some((u) => u.id === editing.id)
-                  ? 'Admin-Konto bearbeiten'
-                  : 'Neues Admin-Konto anlegen'}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setEditing(null)}
-                className="p-1 text-slate-500"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 overflow-y-auto space-y-4 flex-1">
-              {modalError && (
-                <div className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg">
-                  {modalError}
-                </div>
-              )}
-
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Name
-                </span>
-                <input
-                  type="text"
-                  required
-                  value={editing.name}
-                  onChange={(e) => setEditing({ ...editing, name: e.target.value })}
-                  placeholder="z. B. Max Mustermann"
-                  className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
-                />
-              </label>
-
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  E-Mail (Login)
-                </span>
-                <input
-                  type="email"
-                  required
-                  value={editing.email}
-                  onChange={(e) => setEditing({ ...editing, email: e.target.value })}
-                  placeholder="admin2@meinedomain.de"
-                  className="w-full px-3.5 py-2 font-mono text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
-                />
-              </label>
-
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Passwort{' '}
-                  {users.some((u) => u.id === editing.id)
-                    ? '(leer lassen = unverändert)'
-                    : '(mind. 8 Zeichen)'}
-                </span>
-                <input
-                  type="password"
-                  value={editing.password}
-                  onChange={(e) => setEditing({ ...editing, password: e.target.value })}
-                  placeholder="••••••••••••"
-                  className="w-full px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
-                />
-              </label>
-
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Optionale IP / CIDR-Freigaben für dieses Konto (leer = uneingeschränkt)
-                </span>
-                <input
-                  type="text"
-                  value={allowedIpsInput}
-                  onChange={(e) => setAllowedIpsInput(e.target.value)}
-                  placeholder="10.8.0.0/24, 192.168.10.0/24"
-                  className="w-full px-3.5 py-2 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg"
-                />
-              </label>
-
-              <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={editing.enabled}
-                  disabled={editing.id === currentUser.id}
-                  onChange={(e) => setEditing({ ...editing, enabled: e.target.checked })}
-                  className="rounded border-slate-300 text-orange-700 focus:ring-orange-600 disabled:opacity-50"
-                />
-                Admin-Konto aktiv (Anmeldung erlaubt)
-              </label>
-            </div>
-
-            <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-3 bg-slate-50/60 dark:bg-slate-900">
-              <button
-                type="button"
-                onClick={() => setEditing(null)}
-                className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300"
-              >
-                Abbrechen
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 rounded-lg"
-              >
-                Speichern
-              </button>
-            </div>
-          </form>
-        </div>
       )}
     </div>
   );

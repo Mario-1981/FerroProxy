@@ -1,5 +1,15 @@
-import React, { useState } from 'react';
-import { ArrowLeft, KeyRound, Lock, Moon, Shield, Smartphone, Sun, UserPlus } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Globe,
+  KeyRound,
+  Lock,
+  Moon,
+  Shield,
+  Smartphone,
+  Sun,
+  UserPlus,
+} from 'lucide-react';
 import type { AdminUser, ProxyState } from '../types/proxy';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
@@ -13,6 +23,7 @@ interface LoginViewProps {
   needsBootstrap: boolean;
   clientIp: string;
   enforceIpAllowlist: boolean;
+  ssoStatus: { enabled: boolean; providerName: string };
   darkMode: boolean;
   onToggleDark: () => void;
   onAuthenticated: (payload: {
@@ -23,6 +34,7 @@ interface LoginViewProps {
     requires2faSetup?: boolean;
     state: ProxyState;
   }) => void;
+  onSsoComplete: () => void;
 }
 
 interface Pending2faState {
@@ -40,9 +52,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
   needsBootstrap,
   clientIp,
   enforceIpAllowlist,
+  ssoStatus,
   darkMode,
   onToggleDark,
   onAuthenticated,
+  onSsoComplete,
 }) => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -51,13 +65,106 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [allowedIpsInput, setAllowedIpsInput] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [ssoBusy, setSsoBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ssoPopupRef = useRef<Window | null>(null);
 
   // Schritt 2: 2FA-Challenge (Authenticator-App / USB-Key)
   const [pending2fa, setPending2fa] = useState<Pending2faState | null>(null);
   const [active2faTab, setActive2faTab] = useState<'totp' | 'webauthn'>('totp');
   const [totpCode, setTotpCode] = useState('');
   const [verifyingKey, setVerifyingKey] = useState(false);
+
+  // Fehler aus direkter SSO-Weiterleitung (?sso_error=...) anzeigen und aus URL entfernen
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      const ssoErr = url.searchParams.get('sso_error');
+      if (ssoErr) {
+        setError(ssoErr);
+        url.searchParams.delete('sso_error');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Popup-Rückmeldung (strict same-origin) für Iframe-Umgebungen
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (ssoPopupRef.current && event.source !== ssoPopupRef.current) return;
+      const data = event.data as { type?: string; error?: string } | null;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'FERROPROXY_SSO_SUCCESS') {
+        ssoPopupRef.current = null;
+        setSsoBusy(false);
+        setError(null);
+        onSsoComplete();
+      } else if (data.type === 'FERROPROXY_SSO_ERROR') {
+        ssoPopupRef.current = null;
+        setSsoBusy(false);
+        setError(data.error || 'SSO-Anmeldung fehlgeschlagen.');
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [onSsoComplete]);
+
+  const handleSsoLogin = async () => {
+    setError(null);
+    setSsoBusy(true);
+    try {
+      const res = await fetch(`/api/v1/auth/sso/url?rememberMe=${rememberMe ? '1' : '0'}`, {
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'FerroProxy' },
+      });
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        setError(data.error || 'SSO-Anmeldung konnte nicht gestartet werden.');
+        setSsoBusy(false);
+        return;
+      }
+
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+
+      if (inIframe) {
+        const popup = window.open(
+          data.url,
+          'ferroproxy_admin_sso',
+          'width=560,height=720,resizable=yes,scrollbars=yes'
+        );
+        if (!popup) {
+          setError('Popup wurde vom Browser blockiert. Bitte Popups für diese Seite zulassen.');
+          setSsoBusy(false);
+          return;
+        }
+        ssoPopupRef.current = popup;
+        const timer = window.setInterval(() => {
+          if (popup.closed) {
+            window.clearInterval(timer);
+            if (ssoPopupRef.current === popup) {
+              ssoPopupRef.current = null;
+              setSsoBusy(false);
+              onSsoComplete();
+            }
+          }
+        }, 500);
+      } else {
+        window.location.assign(data.url);
+      }
+    } catch {
+      setError('Verbindung zum FerroProxy-Server fehlgeschlagen.');
+      setSsoBusy(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -300,7 +407,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 {pending2fa
                   ? `Passwort für „${pending2fa.user.email}“ wurde bestätigt. Schließen Sie die Anmeldung per Authenticator-App (TOTP) oder USB-Sicherheitsschlüssel (FIDO2) ab.`
                   : needsBootstrap
-                    ? 'Erstellen Sie das erste Administrator-Konto. Das Passwort wird serverseitig mit Salt gehasht. Nach dem Login können Sie direkt eine Authenticator-App und USB-Sicherheitsschlüssel aktivieren.'
+                    ? 'Erstellen Sie das Administrator-Konto für FerroProxy. Das Passwort wird serverseitig mit Salt gehasht. Nach dem Login können Sie direkt eine Authenticator-App und USB-Sicherheitsschlüssel aktivieren.'
                     : 'Melden Sie sich mit Ihrem FerroProxy-Admin-Konto an. Jede Anfrage wird serverseitig anhand Ihres Kontos, optionaler 2FA und der IP/CIDR-Regeln geprüft.'}
               </p>
             </div>
@@ -471,7 +578,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   {needsBootstrap
                     ? 'Nach dem Anlegen wird der Einrichtungs-Endpunkt automatisch gesperrt.'
-                    : 'Weitere Admin-Konten, 2FA (App & USB-Key) und IP-Regeln können nach der Anmeldung verwaltet werden.'}
+                    : 'Zugangsdaten, 2FA (App & USB-Key) und IP-Regeln können nach der Anmeldung verwaltet werden.'}
                 </p>
               </div>
 
@@ -481,6 +588,30 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   className="p-3 text-xs font-medium text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg"
                 >
                   {error}
+                </div>
+              )}
+
+              {!needsBootstrap && ssoStatus.enabled && (
+                <div className="space-y-4">
+                  <button
+                    type="button"
+                    disabled={ssoBusy || submitting}
+                    onClick={() => void handleSsoLogin()}
+                    className="w-full inline-flex items-center justify-center gap-2.5 px-4 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 disabled:opacity-60 rounded-lg transition-colors"
+                  >
+                    <Globe className="w-4 h-4 text-orange-700 dark:text-orange-400" />
+                    {ssoBusy
+                      ? `Weiterleitung zu ${ssoStatus.providerName}…`
+                      : `Mit ${ssoStatus.providerName} (SSO) anmelden`}
+                  </button>
+
+                  <div className="relative flex items-center">
+                    <div className="flex-1 border-t border-slate-200 dark:border-slate-800" />
+                    <span className="px-3 text-[11px] text-slate-400 dark:text-slate-500">
+                      oder mit lokalem Admin-Passwort
+                    </span>
+                    <div className="flex-1 border-t border-slate-200 dark:border-slate-800" />
+                  </div>
                 </div>
               )}
 

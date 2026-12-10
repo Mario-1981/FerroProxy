@@ -797,4 +797,178 @@ export class SsoService {
       };
     }
   }
+
+  public async discoverOidc(issuerUrl: string): Promise<{
+    issuer: string;
+    authorization_endpoint: string;
+    token_endpoint: string;
+    userinfo_endpoint?: string;
+    jwks_uri: string;
+  }> {
+    const doc = await this.getDiscovery(issuerUrl);
+    return {
+      issuer: doc.issuer,
+      authorization_endpoint: doc.authorization_endpoint,
+      token_endpoint: doc.token_endpoint,
+      userinfo_endpoint: doc.userinfo_endpoint,
+      jwks_uri: doc.jwks_uri,
+    };
+  }
+
+  public async exchangeAndVerifyOidcCode(params: {
+    issuerUrl: string;
+    clientId: string;
+    clientSecret?: string;
+    code: string;
+    redirectUri: string;
+    codeVerifier: string;
+    expectedNonce: string;
+    groupsClaim?: string;
+  }): Promise<{
+    sub: string;
+    email: string;
+    user: string;
+    name: string;
+    groups: string[];
+    claims: Record<string, unknown>;
+  }> {
+    const discovery = await this.getDiscovery(params.issuerUrl);
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: params.code,
+      redirect_uri: params.redirectUri,
+      client_id: params.clientId,
+      code_verifier: params.codeVerifier,
+    });
+    if (params.clientSecret && params.clientSecret.trim()) {
+      form.set('client_secret', params.clientSecret.trim());
+    }
+
+    const tokenRes = await fetch(discovery.token_endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+        'User-Agent': 'FerroProxy-Admin-OIDC/1.0',
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!tokenRes.ok) {
+      throw new Error(`OIDC Token-Austausch fehlgeschlagen (HTTP ${tokenRes.status}).`);
+    }
+
+    const tokenJson = (await tokenRes.json()) as {
+      id_token?: string;
+      access_token?: string;
+    };
+    if (!tokenJson.id_token) {
+      throw new Error('Kein OIDC ID-Token vom Identity Provider erhalten.');
+    }
+
+    let jwks = await this.getJwks(discovery.jwks_uri, false);
+    let verified: { header: Record<string, unknown>; payload: Record<string, unknown> };
+    try {
+      verified = verifyJwtWithJwk(tokenJson.id_token, jwks);
+    } catch {
+      jwks = await this.getJwks(discovery.jwks_uri, true);
+      verified = verifyJwtWithJwk(tokenJson.id_token, jwks);
+    }
+
+    const claims = verified.payload;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof claims.exp !== 'number' || claims.exp < nowSec - 30) {
+      throw new Error('OIDC ID-Token ist abgelaufen.');
+    }
+    if (typeof claims.nbf === 'number' && claims.nbf > nowSec + 60) {
+      throw new Error('OIDC ID-Token ist noch nicht gültig.');
+    }
+    const issNorm = String(claims.iss || '').replace(/\/+$/, '');
+    const expectedIss = discovery.issuer.replace(/\/+$/, '');
+    if (issNorm !== expectedIss) {
+      throw new Error('OIDC Issuer stimmt nicht überein.');
+    }
+    const aud = claims.aud;
+    const audOk = Array.isArray(aud) ? aud.includes(params.clientId) : aud === params.clientId;
+    if (!audOk) {
+      throw new Error('OIDC Audience stimmt nicht mit der Client-ID überein.');
+    }
+    if (!claims.nonce || !timingSafeEqualStr(String(claims.nonce), params.expectedNonce)) {
+      throw new Error('OIDC Nonce stimmt nicht überein.');
+    }
+
+    const readClaimPath = (obj: Record<string, unknown>, pathStr: string): unknown => {
+      const parts = pathStr.split('.').map((p) => p.trim()).filter(Boolean);
+      let curr: unknown = obj;
+      for (const p of parts) {
+        if (!curr || typeof curr !== 'object' || !(p in (curr as Record<string, unknown>))) {
+          return undefined;
+        }
+        curr = (curr as Record<string, unknown>)[p];
+      }
+      return curr;
+    };
+
+    const claimName = (params.groupsClaim || 'groups').trim() || 'groups';
+    let mergedClaims: Record<string, unknown> = { ...claims };
+    const hasGroupsInIdToken =
+      readClaimPath(claims, claimName) !== undefined || claims.groups !== undefined;
+
+    if (
+      tokenJson.access_token &&
+      discovery.userinfo_endpoint &&
+      isSafeEndpointUrl(discovery.userinfo_endpoint) &&
+      (!claims.email || !hasGroupsInIdToken)
+    ) {
+      try {
+        const uiRes = await fetch(discovery.userinfo_endpoint, {
+          headers: {
+            Authorization: `Bearer ${tokenJson.access_token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (uiRes.ok) {
+          const uiJson = (await uiRes.json()) as Record<string, unknown>;
+          mergedClaims = { ...uiJson, ...claims };
+          if (readClaimPath(claims, claimName) === undefined && readClaimPath(uiJson, claimName) !== undefined) {
+            mergedClaims[claimName] = readClaimPath(uiJson, claimName);
+          }
+        }
+      } catch {
+        // Proceed with verified ID token claims
+      }
+    }
+
+    const extractGroupsFrom = (val: unknown): string[] => {
+      if (Array.isArray(val)) {
+        return val.map((g) => String(g).trim()).filter(Boolean);
+      }
+      if (typeof val === 'string') {
+        return val.split(/[,;\s]+/).map((g) => g.trim()).filter(Boolean);
+      }
+      return [];
+    };
+
+    const groupSet = new Set<string>([
+      ...extractGroupsFrom(readClaimPath(mergedClaims, claimName)),
+      ...extractGroupsFrom(mergedClaims[claimName]),
+      ...extractGroupsFrom(mergedClaims.groups),
+    ]);
+
+    const sub = String(mergedClaims.sub || '');
+    const email = String(mergedClaims.email || '');
+    const user = String(mergedClaims.preferred_username || email || sub);
+    const name = String(mergedClaims.name || user);
+
+    return {
+      sub,
+      email,
+      user,
+      name,
+      groups: [...groupSet],
+      claims: mergedClaims,
+    };
+  }
 }

@@ -8,6 +8,7 @@ import { Sidebar } from './components/Sidebar';
 import type {
   AccessList,
   AdminSecurityConfig,
+  AdminSsoConfig,
   AdminUser,
   CertApiConfig,
   CrowdSecConfig,
@@ -76,7 +77,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   access: 'Zugriffslisten',
   crowdsec: 'CrowdSec Bouncer',
   geoip: 'GeoIP-Blocker',
-  users: 'Admin-Konten, 2FA & IP-Zugriff',
+  users: 'Admin, SSO, 2FA & IP-Zugriff',
   tester: 'Routing-Tester',
 };
 
@@ -95,6 +96,10 @@ export default function App() {
   const [clientIp, setClientIp] = useState<string>('127.0.0.1');
   const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(true);
   const [enforceIpAllowlist, setEnforceIpAllowlist] = useState<boolean>(false);
+  const [ssoStatus, setSsoStatus] = useState<{ enabled: boolean; providerName: string }>({
+    enabled: false,
+    providerName: 'SSO',
+  });
   const [twoFaEmergencyDisabled, setTwoFaEmergencyDisabled] = useState<boolean>(false);
   const [requires2faSetup, setRequires2faSetup] = useState<boolean>(false);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
@@ -182,10 +187,12 @@ export default function App() {
           needsBootstrap: boolean;
           clientIp: string;
           enforceIpAllowlist: boolean;
+          sso?: { enabled: boolean; providerName: string };
         };
         setNeedsBootstrap(data.needsBootstrap);
         setClientIp(data.clientIp);
         setEnforceIpAllowlist(data.enforceIpAllowlist);
+        setSsoStatus(data.sso || { enabled: false, providerName: 'SSO' });
       }
     } catch {
       // Handled in UI
@@ -314,9 +321,11 @@ export default function App() {
           needsBootstrap={needsBootstrap}
           clientIp={clientIp}
           enforceIpAllowlist={enforceIpAllowlist}
+          ssoStatus={ssoStatus}
           darkMode={darkMode}
           onToggleDark={() => setDarkMode((d) => !d)}
           onAuthenticated={handleAuthenticated}
+          onSsoComplete={() => void fetchAuthStatus(true)}
         />
         <OfflineIndicator />
       </>
@@ -505,8 +514,10 @@ export default function App() {
     try {
       const response = await fetch(`/api/v1/cert-sync/sources/${encodeURIComponent(id)}/run`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${authToken}`,
+          'X-Requested-With': 'FerroProxy',
         },
       });
       const data = await response.json();
@@ -540,24 +551,6 @@ export default function App() {
     return res.error || 'Fehler beim Speichern.';
   };
 
-  const handleDeleteUser = async (id: string): Promise<string | null> => {
-    const res = await apiRequest(`/api/v1/users/${encodeURIComponent(id)}`, 'DELETE');
-    if (res.ok) {
-      showToast('Admin-Konto gelöscht');
-      return null;
-    }
-    return res.error || 'Fehler beim Löschen.';
-  };
-
-  const handleResetUser2fa = async (id: string): Promise<string | null> => {
-    const res = await apiRequest(`/api/v1/users/${encodeURIComponent(id)}/reset-2fa`, 'POST');
-    if (res.ok) {
-      showToast('2FA für das Admin-Konto zurückgesetzt');
-      return null;
-    }
-    return res.error || 'Fehler beim Zurücksetzen der 2FA.';
-  };
-
   const handleSyncAuthState = (
     nextState: ProxyState,
     nextUser?: AdminUser,
@@ -587,6 +580,19 @@ export default function App() {
       return null;
     }
     return res.error || 'Fehler beim Speichern.';
+  };
+
+  const handleSaveAdminSso = async (sso: AdminSsoConfig): Promise<string | null> => {
+    const res = await apiRequest('/api/v1/admin-sso', 'PUT', sso);
+    if (res.ok) {
+      setSsoStatus({
+        enabled: Boolean(sso.enabled && sso.issuerUrl && sso.clientId),
+        providerName: sso.providerName || 'SSO',
+      });
+      showToast(sso.enabled ? `Admin-SSO (${sso.providerName || 'OIDC'}) gespeichert` : 'Admin-SSO deaktiviert');
+      return null;
+    }
+    return res.error || 'Fehler beim Speichern der Admin-SSO-Konfiguration.';
   };
 
   const handleSaveCrowdSec = async (
@@ -708,7 +714,7 @@ export default function App() {
               role="alert"
               className="mb-6 p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-sm text-amber-900 dark:text-amber-200"
             >
-              <strong>2FA-Pflicht aktiv:</strong> Für Admin-Konten ist eine Zwei-Faktor-Authentifizierung
+              <strong>2FA-Pflicht aktiv:</strong> Für das Admin-Konto ist eine Zwei-Faktor-Authentifizierung
               vorgeschrieben. Bitte richten Sie unten eine <strong>Authenticator-App (TOTP)</strong> oder
               einen <strong>Passkey / Sicherheitsschlüssel</strong> ein, um alle weiteren Bereiche freizuschalten.
             </div>
@@ -836,16 +842,14 @@ export default function App() {
             )}
             {(requires2faSetup || activeSection === 'users') && (
               <UsersAccessControlView
-                users={state.users}
                 currentUser={currentUser}
                 adminSecurity={state.adminSecurity}
                 clientIp={clientIp}
                 authToken={authToken}
                 twoFaEmergencyDisabled={twoFaEmergencyDisabled}
                 onSaveUser={handleSaveUser}
-                onDeleteUser={handleDeleteUser}
-                onResetUser2fa={handleResetUser2fa}
                 onSaveAdminSecurity={handleSaveAdminSecurity}
+                onSaveAdminSso={handleSaveAdminSso}
                 onSyncAuthState={handleSyncAuthState}
               />
             )}

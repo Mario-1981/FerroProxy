@@ -24,12 +24,30 @@ export interface AdminUser {
   securityKeys?: AdminSecurityKeyInfo[];
 }
 
+export interface AdminSsoConfig {
+  enabled: boolean;
+  providerName: string;
+  issuerUrl: string;
+  clientId: string;
+  hasStoredClientSecret?: boolean;
+  clientSecret?: string; // Nur beim Speichern übermittelt, niemals im State/Response gespeichert
+  clearClientSecret?: boolean; // Nur beim Speichern übermittelt
+  clientSecretEnv?: string; // Optionaler Fallback über Umgebungsvariable
+  scopes: string[];
+  groupsClaim: string; // Standard: 'groups' (unterstützt auch Pfad wie 'realm_access.roles')
+  allowedGroups: string[]; // z. B. ['ferroproxy-admins']
+  allowedEmails: string[]; // z. B. ['admin@firma.de', '*@ops.firma.de']
+  allowAllAuthenticated?: boolean; // Nur aktivieren, wenn IdP den Zugriff bereits auf diese App einschränkt
+  publicBaseUrl?: string; // Optionale externe Admin-URL (z. B. https://proxy.meinedomain.de)
+}
+
 export interface AdminSecurityConfig {
   enforceIpAllowlist: boolean;
   allowedCidrs: string[];
   sessionTtlHours: number;
   allowedOrigins: string[];
   require2fa?: boolean;
+  sso?: AdminSsoConfig;
 }
 
 export interface CustomLocation {
@@ -247,11 +265,9 @@ export interface CertSyncSource {
   id: string;
   name: string;
   baseUrl: string;
-  tokenEnv: string; // Name der Umgebungsvariable für Rust/TOML (nie Klartext in Config)
-  hasToken: boolean; // Zeigt an, ob ein Live-Token im Server-Speicher hinterlegt ist
+  hasToken: boolean; // Zeigt an, ob ein API-Token verschlüsselt (AES-256-GCM) auf dem Server hinterlegt ist
   domainFilter: string[]; // Leer = alle vom Hub freigegebenen Zertifikate übernehmen
   syncIntervalMins: number;
-  targetDir: string;
   allowSelfSignedTls: boolean;
   enabled: boolean;
   lastSyncAt?: string;

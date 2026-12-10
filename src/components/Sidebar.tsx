@@ -12,7 +12,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldEllipsis,
-  Users,
+  User,
   X,
 } from 'lucide-react';
 import type { AdminUser, NavSection, ProxyState } from '../types/proxy';
@@ -111,9 +111,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         },
         {
           id: 'users',
-          label: 'Admins, 2FA & IPs',
-          icon: Users,
-          count: state.users.length,
+          label: 'Admin, SSO & 2FA',
+          icon: User,
         },
       ],
     },
