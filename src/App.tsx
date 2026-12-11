@@ -94,7 +94,9 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AdminUser | null>(null);
   const [clientIp, setClientIp] = useState<string>('127.0.0.1');
-  const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(true);
+  const [needsBootstrap, setNeedsBootstrap] = useState<boolean>(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [enforceIpAllowlist, setEnforceIpAllowlist] = useState<boolean>(false);
   const [ssoStatus, setSsoStatus] = useState<{ enabled: boolean; providerName: string }>({
     enabled: false,
@@ -147,55 +149,83 @@ export default function App() {
 
   const fetchAuthStatus = useCallback(async (tryRestoreSession = true) => {
     setAuthLoading(true);
+    setStatusError(null);
+    setStorageError(null);
+    const retryDelaysMs = [0, 1200, 2500, 4000];
     try {
-      if (tryRestoreSession) {
-        const meRes = await fetch('/api/v1/auth/me', {
-          credentials: 'same-origin',
-          headers: { 'X-Requested-With': 'FerroProxy' },
-        });
-        if (meRes.ok) {
-          const meData = (await meRes.json()) as {
-            token?: string;
-            user?: AdminUser;
-            clientIp?: string;
-            twoFaEmergencyDisabled?: boolean;
-            requires2faSetup?: boolean;
-            state?: ProxyState;
-          };
-          if (meData.token && meData.user && meData.state) {
-            setAuthToken(meData.token);
-            setCurrentUser(meData.user);
-            setClientIp(meData.clientIp || '127.0.0.1');
-            setTwoFaEmergencyDisabled(Boolean(meData.twoFaEmergencyDisabled));
-            setRequires2faSetup(Boolean(meData.requires2faSetup));
-            setState(meData.state);
-            setNeedsBootstrap(false);
-            if (meData.requires2faSetup || meData.twoFaEmergencyDisabled) {
-              setActiveSection('users');
+      for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+        if (retryDelaysMs[attempt] > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+        }
+        try {
+          if (tryRestoreSession) {
+            const meRes = await fetch('/api/v1/auth/me', {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'X-Requested-With': 'FerroProxy' },
+            });
+            if (meRes.ok) {
+              const meData = (await meRes.json()) as {
+                token?: string;
+                user?: AdminUser;
+                clientIp?: string;
+                twoFaEmergencyDisabled?: boolean;
+                requires2faSetup?: boolean;
+                state?: ProxyState;
+              };
+              if (meData.token && meData.user && meData.state) {
+                setAuthToken(meData.token);
+                setCurrentUser(meData.user);
+                setClientIp(meData.clientIp || '127.0.0.1');
+                setTwoFaEmergencyDisabled(Boolean(meData.twoFaEmergencyDisabled));
+                setRequires2faSetup(Boolean(meData.requires2faSetup));
+                setState(meData.state);
+                setNeedsBootstrap(false);
+                setStatusError(null);
+                setStorageError(null);
+                if (meData.requires2faSetup || meData.twoFaEmergencyDisabled) {
+                  setActiveSection('users');
+                }
+                if (!meData.requires2faSetup) {
+                  void fetchProxyStatus(meData.token);
+                }
+                return;
+              }
             }
-            if (!meData.requires2faSetup) {
-              void fetchProxyStatus(meData.token);
-            }
-            return;
           }
+
+          const res = await fetch('/api/v1/auth/status', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              needsBootstrap?: boolean;
+              storageError?: string | null;
+              clientIp?: string;
+              enforceIpAllowlist?: boolean;
+              sso?: { enabled: boolean; providerName: string };
+            };
+            if (typeof data.needsBootstrap === 'boolean') {
+              setNeedsBootstrap(Boolean(data.needsBootstrap) && !data.storageError);
+              setStorageError(data.storageError || null);
+              setClientIp(data.clientIp || '127.0.0.1');
+              setEnforceIpAllowlist(Boolean(data.enforceIpAllowlist));
+              setSsoStatus(data.sso || { enabled: false, providerName: 'SSO' });
+              setStatusError(null);
+              return;
+            }
+          }
+        } catch {
+          // Transient network / container restart error — retry below
         }
       }
 
-      const res = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          needsBootstrap: boolean;
-          clientIp: string;
-          enforceIpAllowlist: boolean;
-          sso?: { enabled: boolean; providerName: string };
-        };
-        setNeedsBootstrap(data.needsBootstrap);
-        setClientIp(data.clientIp);
-        setEnforceIpAllowlist(data.enforceIpAllowlist);
-        setSsoStatus(data.sso || { enabled: false, providerName: 'SSO' });
-      }
-    } catch {
-      // Handled in UI
+      // Server konnte nach mehreren Versuchen nicht erreicht werden — niemals fälschlich in die Ersteinrichtung fallen!
+      setNeedsBootstrap(false);
+      setStatusError(
+        'Der FerroProxy-Server startet gerade neu oder ist vorübergehend nicht erreichbar. Bestehende Konfigurationen bleiben unverändert.'
+      );
     } finally {
       setAuthLoading(false);
     }
@@ -310,6 +340,37 @@ export default function App() {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
         Verbinde mit FerroProxy-Server…
+      </div>
+    );
+  }
+
+  if (statusError || storageError) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 shadow-sm">
+          <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            {storageError
+              ? 'Datenverzeichnis vorübergehend geschützt'
+              : 'FerroProxy-Server startet neu'}
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+            {storageError || statusError}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Die Ersteinrichtung wird in diesem Zustand bewusst nicht gestartet, um bestehende
+            Einstellungen zu schützen.
+          </p>
+          <div className="pt-1 flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void fetchAuthStatus(true)}
+              className="px-4 py-2 text-sm font-medium text-white bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-500 rounded-lg transition-colors"
+            >
+              Erneut verbinden
+            </button>
+          </div>
+        </div>
+        <OfflineIndicator />
       </div>
     );
   }

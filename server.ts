@@ -270,10 +270,11 @@ function hydrateFromPersistence(): void {
   if (authResult.status === 'ok') {
     const loadedAuth = authResult.data;
     const allowedUserIds = new Set<string>(['usr-env-admin', ...state.users.map((u) => u.id)]);
-    adminClaimed = Boolean(loadedAuth.adminClaimed);
     for (const [k, v] of loadedAuth.passwords || []) {
       if (allowedUserIds.has(k)) passwordStore.set(k, v);
     }
+    adminClaimed =
+      Boolean(loadedAuth.adminClaimed) || (state.users.length > 0 && passwordStore.size > 0);
     for (const [k, v] of loadedAuth.totp || []) {
       if (allowedUserIds.has(k)) totpStore.set(k, v);
     }
@@ -1580,7 +1581,10 @@ function createWebAuthnLoginOptions(userId: string, rpId: string) {
 }
 
 function needsBootstrap(): boolean {
-  return !hasEnvAdmin() && !adminClaimed;
+  if (hasEnvAdmin()) return false;
+  if (persistence.hasStorageError()) return false;
+  if (state.users.length > 0) return false;
+  return !adminClaimed;
 }
 
 function nowStamp(): string {
@@ -1951,12 +1955,19 @@ function buildApp(): express.Express {
 
   app.get('/api/v1/auth/status', (req: Request, res: Response) => {
     const sso = state.adminSecurity.sso;
+    const storageError = persistence.hasStorageError()
+      ? persistence.getError() ||
+        'Datenverzeichnis (/data) ist derzeit nicht verfügbar oder schreibgeschützt.'
+      : null;
     const ssoReady = Boolean(
-      !needsBootstrap() && sso?.enabled && sso.issuerUrl?.trim() && sso.clientId?.trim()
+      !storageError && !needsBootstrap() && sso?.enabled && sso.issuerUrl?.trim() && sso.clientId?.trim()
     );
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     res.json({
       needsBootstrap: needsBootstrap(),
       envAdminActive: hasEnvAdmin(),
+      storageError,
       clientIp: normalizeClientIp(req),
       enforceIpAllowlist: state.adminSecurity.enforceIpAllowlist,
       sso: {
@@ -2177,6 +2188,15 @@ function buildApp(): express.Express {
     ) {
       res.status(403).json({
         error: `Ersteinrichtung von IP ${clientIp} durch globale Admin-IP-Allowlist abgelehnt.`,
+      });
+      return;
+    }
+
+    if (persistence.hasStorageError()) {
+      res.status(503).json({
+        error:
+          persistence.getError() ||
+          'Datenverzeichnis (/data) ist derzeit nicht verfügbar. Ersteinrichtung zum Schutz bestehender Daten gesperrt.',
       });
       return;
     }

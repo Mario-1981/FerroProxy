@@ -154,6 +154,10 @@ export class PersistenceManager {
     return this.initError;
   }
 
+  public hasStorageError(): boolean {
+    return this.writeLocked || Boolean(this.dataDir && !this.active);
+  }
+
   public lockWrites(reason: string): void {
     this.writeLocked = true;
     this.initError = reason;
@@ -213,7 +217,17 @@ export class PersistenceManager {
     validator: (parsed: unknown) => parsed is T,
     mode = 0o600
   ): LoadResult<T> {
-    if (!this.active) return { status: 'missing' };
+    if (!this.active) {
+      if (this.dataDir) {
+        return {
+          status: 'corrupt',
+          error:
+            this.initError ||
+            `Datenverzeichnis ${this.dataDir} ist nicht verfügbar — Ersteinrichtung zum Schutz bestehender Daten gesperrt.`,
+        };
+      }
+      return { status: 'missing' };
+    }
 
     const target = this.resolveInside(relPath);
     const bakPath = `${target}.bak`;
