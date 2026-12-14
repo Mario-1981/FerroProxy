@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
@@ -1420,12 +1421,62 @@ function verifyWebAuthnAssertion(params: {
   return { newSignCount };
 }
 
+const TRUSTED_PROXY_CIDRS: string[] = [
+  '127.0.0.1/32',
+  '::1/128',
+  ...(process.env.FERROPROXY_TRUSTED_PROXIES || '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean),
+];
+
+function stripIpv4Mapped(ip: string): string {
+  const trimmed = ip.trim();
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+function isTrustedProxyHop(ip: string): boolean {
+  return ipAllowedByList(ip, TRUSTED_PROXY_CIDRS, false);
+}
+
 function normalizeClientIp(req: Request): string {
-  const raw = req.socket.remoteAddress || '127.0.0.1';
-  if (raw.startsWith('::ffff:')) {
-    return raw.slice(7);
+  const peerIp = stripIpv4Mapped(req.socket.remoteAddress || '127.0.0.1');
+  if (!isTrustedProxyHop(peerIp)) {
+    return peerIp;
   }
-  return raw;
+
+  // Hinter lokalem Reverse Proxy (z. B. FerroProxy selbst auf 127.0.0.1) oder explizit vertrauten Proxys:
+  // X-Forwarded-For von rechts nach links auswerten (unverfälschbarer letzter Proxy-Hop)
+  const rawXff = req.headers['x-forwarded-for'];
+  const xffString = Array.isArray(rawXff)
+    ? rawXff.join(',')
+    : typeof rawXff === 'string'
+      ? rawXff
+      : '';
+  if (xffString) {
+    const hops = xffString
+      .split(',')
+      .map((h) => stripIpv4Mapped(h))
+      .filter((h) => net.isIP(h) !== 0);
+    for (let i = hops.length - 1; i >= 0; i -= 1) {
+      if (!isTrustedProxyHop(hops[i])) {
+        return hops[i];
+      }
+    }
+    if (hops.length > 0) {
+      return hops[0];
+    }
+  }
+
+  const rawRealIp = req.headers['x-real-ip'];
+  const realIp = stripIpv4Mapped(
+    Array.isArray(rawRealIp) ? rawRealIp[0] || '' : typeof rawRealIp === 'string' ? rawRealIp : ''
+  );
+  if (realIp && net.isIP(realIp) !== 0) {
+    return realIp;
+  }
+
+  return peerIp;
 }
 
 function ipv4ToInt(ip: string): number | null {
@@ -1440,9 +1491,52 @@ function ipv4ToInt(ip: string): number | null {
   return result >>> 0;
 }
 
+function ipv6ToBigInt(ip: string): bigint | null {
+  const clean = ip.trim().toLowerCase().split('%')[0];
+  if (net.isIPv6(clean) === false) return null;
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+
+  const expandV4Tail = (parts: string[]): string[] | null => {
+    if (parts.length === 0) return [];
+    const last = parts[parts.length - 1];
+    if (!last.includes('.')) return parts;
+    const v4 = ipv4ToInt(last);
+    if (v4 === null) return null;
+    return [
+      ...parts.slice(0, -1),
+      ((v4 >>> 16) & 0xffff).toString(16),
+      (v4 & 0xffff).toString(16),
+    ];
+  };
+
+  const normLeft = expandV4Tail(left);
+  const normRight = expandV4Tail(right);
+  if (!normLeft || !normRight) return null;
+
+  const missing = 8 - (normLeft.length + normRight.length);
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 0)) {
+    return null;
+  }
+  const full =
+    halves.length === 2
+      ? [...normLeft, ...Array<string>(missing).fill('0'), ...normRight]
+      : normLeft;
+  if (full.length !== 8) return null;
+
+  let value = 0n;
+  for (const seg of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+    value = (value << 16n) | BigInt(parseInt(seg, 16));
+  }
+  return value;
+}
+
 function ipMatchesCidr(ip: string, rule: string): boolean {
   const cleanRule = rule.trim().toLowerCase();
-  const cleanIp = ip.trim().toLowerCase();
+  const cleanIp = stripIpv4Mapped(ip).toLowerCase();
   if (cleanRule === 'all' || cleanRule === '0.0.0.0/0' || cleanRule === '::/0') return true;
   if (cleanRule === cleanIp) return true;
   if ((cleanRule === '::1/128' || cleanRule === '::1') && (cleanIp === '::1' || cleanIp === '127.0.0.1')) {
@@ -1455,13 +1549,24 @@ function ipMatchesCidr(ip: string, rule: string): boolean {
   const [netIp, prefixRaw] = cleanRule.split('/');
   const clientNum = ipv4ToInt(cleanIp);
   const netNum = ipv4ToInt(netIp);
-  if (clientNum === null || netNum === null) {
-    return cleanIp === netIp;
+  if (clientNum !== null && netNum !== null) {
+    const prefix = prefixRaw === undefined ? 32 : Number(prefixRaw);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+    const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+    return (clientNum & mask) === (netNum & mask);
   }
-  const prefix = prefixRaw === undefined ? 32 : Number(prefixRaw);
-  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
-  const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
-  return (clientNum & mask) === (netNum & mask);
+
+  const clientV6 = ipv6ToBigInt(cleanIp);
+  const netV6 = ipv6ToBigInt(netIp);
+  if (clientV6 !== null && netV6 !== null) {
+    const prefix = prefixRaw === undefined ? 128 : Number(prefixRaw);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return false;
+    if (prefix === 0) return true;
+    const shift = BigInt(128 - prefix);
+    return (clientV6 >> shift) === (netV6 >> shift);
+  }
+
+  return cleanIp === netIp;
 }
 
 function ipAllowedByList(ip: string, cidrs: string[], failOpenWhenEmpty = true): boolean {
