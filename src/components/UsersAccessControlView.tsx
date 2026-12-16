@@ -840,7 +840,7 @@ export const UsersAccessControlView: React.FC<UsersAccessControlViewProps> = ({
               <span className="block text-xs text-slate-500 dark:text-slate-400">
                 Blendet auf der Anmeldeseite die Schaltfläche „Mit {ssoProviderName.trim() || 'SSO'}{' '}
                 anmelden“ ein und nutzt OIDC Authorization Code Flow mit PKCE (S256) sowie
-                JWKS-Signaturprüfung.
+                JWKS-Signaturprüfung (inkl. Post-Quantum ML-DSA-65 & ML-DSA-87 für z. B. Pocket ID).
               </span>
             </span>
           </label>

@@ -26,7 +26,7 @@ services:
       - /tmp:size=16m
     environment:
       - NODE_ENV=production
-      - NODE_OPTIONS=--max-old-space-size=384
+      - NODE_OPTIONS=--max-old-space-size=384 --max-http-header-size=65536
       - PORT=${PORT:-3000}
       - TZ=${TZ:-Europe/Berlin}
       - PUID=${PUID:-10001}

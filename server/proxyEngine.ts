@@ -190,12 +190,14 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const PROXY_MAX_HEADER_SIZE = 65536; // 64 KB Header-Buffer (verhindert 431 / 502 bei großen Post-Quantum ML-DSA-65/87 Bearer-Tokens)
+
 function isValidHeaderName(name: string): boolean {
   return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(name);
 }
 
 function isValidHeaderValue(value: string): boolean {
-  return !/[\r\n\0]/.test(value) && value.length <= 4096;
+  return !/[\r\n\0]/.test(value) && value.length <= 32768;
 }
 
 function sanitizePreservePath(rawUrl: string): string {
@@ -591,7 +593,7 @@ export class LiveProxyEngine {
     this.httpServer = null;
     this.activeHttpPort = null;
 
-    const srv = http.createServer((req, res) => {
+    const srv = http.createServer({ maxHeaderSize: PROXY_MAX_HEADER_SIZE }, (req, res) => {
       void this.handleHttpRequest(req, res, false).catch((err: unknown) => {
         console.error('[FerroProxy] HTTP-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
         if (!res.headersSent) {
@@ -646,18 +648,23 @@ export class LiveProxyEngine {
     }
 
     // Native HTTP/2 (ALPN h2) + HTTP/1.1 fallback + WebSocket upgrade support on the same TLS port
-    const srv = http2.createSecureServer(
-      {
-        cert: fallback.cert,
-        key: fallback.key,
-        minVersion: 'TLSv1.2',
-        allowHTTP1: true,
-        SNICallback: (servername, cb) => {
-          const ctx = this.resolveSniContext(servername);
-          if (ctx) cb(null, ctx);
-          else cb(null, undefined);
-        },
+    const tlsServerOptions: http2.SecureServerOptions & { maxHeaderSize?: number } = {
+      cert: fallback.cert,
+      key: fallback.key,
+      minVersion: 'TLSv1.2',
+      allowHTTP1: true,
+      maxHeaderSize: PROXY_MAX_HEADER_SIZE,
+      settings: {
+        maxHeaderListSize: PROXY_MAX_HEADER_SIZE,
       },
+      SNICallback: (servername, cb) => {
+        const ctx = this.resolveSniContext(servername);
+        if (ctx) cb(null, ctx);
+        else cb(null, undefined);
+      },
+    };
+    const srv = http2.createSecureServer(
+      tlsServerOptions,
       (req, res) => {
         void this.handleHttpRequest(req, res, true).catch((err: unknown) => {
           console.error('[FerroProxy] HTTPS-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
@@ -1443,6 +1450,7 @@ export class LiveProxyEngine {
       path: upstreamPath,
       method,
       headers: outgoingHeaders,
+      maxHeaderSize: PROXY_MAX_HEADER_SIZE,
       timeout: 60_000,
       ...(targetScheme === 'https' ? { rejectUnauthorized: false } : {}),
     };

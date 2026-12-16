@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import type { AccessList, AccessSsoConfig } from '../src/types/proxy.ts';
 
 interface OidcDiscoveryDoc {
@@ -20,6 +21,7 @@ interface JwkEntry {
   crv?: string;
   x?: string;
   y?: string;
+  pub?: string; // RFC 9964 AKP (Algorithm Key Pair) raw public key for ML-DSA-44/65/87
 }
 
 interface PendingOidcFlow {
@@ -96,7 +98,7 @@ function isValidHeaderName(name: string): boolean {
 }
 
 function isValidHeaderValue(value: string): boolean {
-  return !/[\r\n\0]/.test(value) && value.length <= 4096;
+  return !/[\r\n\0]/.test(value) && value.length <= 32768;
 }
 
 function parseCookies(cookieHeader: string | undefined): Map<string, string> {
@@ -149,6 +151,37 @@ function matchesAllowedUsers(allowedUsers: string[], identities: string[]): bool
   return false;
 }
 
+const ML_DSA_SPECS = {
+  'ML-DSA-44': { verifier: ml_dsa44, pubBytes: 1312, sigBytes: 2420 },
+  'ML-DSA-65': { verifier: ml_dsa65, pubBytes: 1952, sigBytes: 3309 },
+  'ML-DSA-87': { verifier: ml_dsa87, pubBytes: 2592, sigBytes: 4627 },
+} as const;
+
+type MlDsaAlg = keyof typeof ML_DSA_SPECS;
+
+function isMlDsaAlg(alg: string): alg is MlDsaAlg {
+  return alg === 'ML-DSA-44' || alg === 'ML-DSA-65' || alg === 'ML-DSA-87';
+}
+
+function verifyMlDsaWithJwk(
+  alg: MlDsaAlg,
+  jwk: JwkEntry,
+  signingInput: Uint8Array,
+  signature: Uint8Array
+): boolean {
+  const spec = ML_DSA_SPECS[alg];
+  if (signature.length !== spec.sigBytes) return false;
+  // RFC 9964 uses kty: "AKP" + "pub"; allow "OKP" + "x" only when jwk.alg explicitly matches
+  const isAkp = jwk.kty === 'AKP';
+  const isTaggedOkp = jwk.kty === 'OKP' && jwk.alg === alg;
+  if (!isAkp && !isTaggedOkp) return false;
+  const rawPubB64 = typeof jwk.pub === 'string' && jwk.pub ? jwk.pub : isTaggedOkp ? jwk.x : undefined;
+  if (!rawPubB64) return false;
+  const pubKeyBytes = new Uint8Array(Buffer.from(rawPubB64, 'base64url'));
+  if (pubKeyBytes.length !== spec.pubBytes) return false;
+  return spec.verifier.verify(signature, signingInput, pubKeyBytes);
+}
+
 function verifyJwtWithJwk(
   jwtToken: string,
   jwks: JwkEntry[]
@@ -160,7 +193,10 @@ function verifyJwtWithJwk(
   const [headerB64, payloadB64, sigB64] = parts;
   const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Record<string, unknown>;
   const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<string, unknown>;
-  const alg = String(header.alg || '');
+  const alg = String(header.alg || '').trim();
+  if (!alg || alg.toLowerCase() === 'none') {
+    throw new Error('Unsignierte oder ungültige OIDC ID-Tokens werden nicht akzeptiert.');
+  }
   const kid = typeof header.kid === 'string' ? header.kid : undefined;
 
   const candidates = kid ? jwks.filter((k) => k.kid === kid) : jwks;
@@ -170,29 +206,42 @@ function verifyJwtWithJwk(
 
   for (const jwk of keysToTry) {
     try {
-      const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+      // Never accept encryption keys or mismatched JWK algorithm bindings
+      if (jwk.use && jwk.use !== 'sig') continue;
+      if (jwk.alg && jwk.alg !== alg) continue;
+
       let verified = false;
-      if (alg === 'RS256' || alg === 'RS384' || alg === 'RS512') {
-        const hashAlg = alg === 'RS256' ? 'sha256' : alg === 'RS384' ? 'sha384' : 'sha512';
-        verified = crypto.verify(hashAlg, signingInput, keyObj, signature);
-      } else if (alg === 'PS256' || alg === 'PS384' || alg === 'PS512') {
-        const hashAlg = alg === 'PS256' ? 'sha256' : alg === 'PS384' ? 'sha384' : 'sha512';
-        verified = crypto.verify(
-          hashAlg,
-          signingInput,
-          { key: keyObj, padding: crypto.constants.RSA_PKCS1_PSS_PADDING },
-          signature
+      if (isMlDsaAlg(alg)) {
+        verified = verifyMlDsaWithJwk(
+          alg,
+          jwk,
+          new Uint8Array(signingInput.buffer, signingInput.byteOffset, signingInput.byteLength),
+          new Uint8Array(signature.buffer, signature.byteOffset, signature.byteLength)
         );
-      } else if (alg === 'ES256' || alg === 'ES384' || alg === 'ES512') {
-        const hashAlg = alg === 'ES256' ? 'sha256' : alg === 'ES384' ? 'sha384' : 'sha512';
-        verified = crypto.verify(
-          hashAlg,
-          signingInput,
-          { key: keyObj, dsaEncoding: 'ieee-p1363' },
-          signature
-        );
-      } else if (alg === 'EdDSA') {
-        verified = crypto.verify(null, signingInput, keyObj, signature);
+      } else {
+        const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+        if (alg === 'RS256' || alg === 'RS384' || alg === 'RS512') {
+          const hashAlg = alg === 'RS256' ? 'sha256' : alg === 'RS384' ? 'sha384' : 'sha512';
+          verified = crypto.verify(hashAlg, signingInput, keyObj, signature);
+        } else if (alg === 'PS256' || alg === 'PS384' || alg === 'PS512') {
+          const hashAlg = alg === 'PS256' ? 'sha256' : alg === 'PS384' ? 'sha384' : 'sha512';
+          verified = crypto.verify(
+            hashAlg,
+            signingInput,
+            { key: keyObj, padding: crypto.constants.RSA_PKCS1_PSS_PADDING },
+            signature
+          );
+        } else if (alg === 'ES256' || alg === 'ES384' || alg === 'ES512') {
+          const hashAlg = alg === 'ES256' ? 'sha256' : alg === 'ES384' ? 'sha384' : 'sha512';
+          verified = crypto.verify(
+            hashAlg,
+            signingInput,
+            { key: keyObj, dsaEncoding: 'ieee-p1363' },
+            signature
+          );
+        } else if (alg === 'EdDSA') {
+          verified = crypto.verify(null, signingInput, keyObj, signature);
+        }
       }
       if (verified) {
         return { header, payload };

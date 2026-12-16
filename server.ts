@@ -5033,7 +5033,7 @@ function buildApp(): express.Express {
 
 async function startServer(): Promise<void> {
   const app = buildApp();
-  const httpServer = http.createServer(app);
+  const httpServer = http.createServer({ maxHeaderSize: 65536 }, app);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
