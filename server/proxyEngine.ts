@@ -206,19 +206,78 @@ function sanitizePreservePath(rawUrl: string): string {
   return stripped ? `/${stripped}` : '';
 }
 
-function applyForwardPath(forwardPath: string | undefined, rawUrl: string): string {
+function normalizeForwardPathBase(forwardPath: string | undefined): string {
   const cleanBase = (forwardPath || '').trim().replace(/\/+$/, '');
-  if (!cleanBase || cleanBase === '/') return rawUrl || '/';
-  const safeBase = cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
+  if (!cleanBase || cleanBase === '/') return '';
+  return cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
+}
+
+function applyForwardPath(
+  forwardPath: string | undefined,
+  rawUrl: string,
+  mode: ProxyHost['forwardPathMode'] = 'root'
+): string {
+  const safeBase = normalizeForwardPathBase(forwardPath);
+  if (!safeBase) return rawUrl || '/';
   const safeRaw = rawUrl.replace(/[\r\n\0]/g, '') || '/';
   const qIdx = safeRaw.indexOf('?');
   const reqPath = qIdx >= 0 ? safeRaw.slice(0, qIdx) : safeRaw;
   const query = qIdx >= 0 ? safeRaw.slice(qIdx) : '';
+
+  if (mode === 'redirect') {
+    return safeRaw;
+  }
+
+  if (mode === 'root') {
+    if (!reqPath || reqPath === '/') {
+      return `${safeBase}${query}`;
+    }
+    return safeRaw;
+  }
+
+  // mode === 'prefix': prepend safeBase unless the incoming path already begins with safeBase (prevents /status/status/...)
   if (!reqPath || reqPath === '/') {
     return `${safeBase}${query}`;
   }
   const suffix = reqPath.startsWith('/') ? reqPath : `/${reqPath}`;
+  if (suffix === safeBase || suffix.startsWith(`${safeBase}/`)) {
+    return `${suffix}${query}`;
+  }
   return `${safeBase}${suffix}${query}`;
+}
+
+function rewriteUpstreamLocation(
+  locationValue: string,
+  targetScheme: 'http' | 'https',
+  targetHost: string,
+  targetPort: number,
+  isTls: boolean,
+  externalHostHeader: string
+): string {
+  const trimmed = locationValue.trim();
+  if (!trimmed || !externalHostHeader || !/^[a-z0-9._\-\[\]:]+$/i.test(externalHostHeader)) {
+    return locationValue;
+  }
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return locationValue;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const parsedScheme = parsed.protocol === 'https:' ? 'https' : 'http';
+    const parsedPort = parsed.port ? Number(parsed.port) : parsedScheme === 'https' ? 443 : 80;
+    const cleanTargetHost = targetHost.replace(/^\[|\]$/g, '').toLowerCase();
+    const parsedHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (parsedScheme === targetScheme && parsedHost === cleanTargetHost && parsedPort === targetPort) {
+      const extScheme = isTls ? 'https' : 'http';
+      const rewritten = `${extScheme}://${externalHostHeader}${parsed.pathname}${parsed.search}${parsed.hash}`;
+      if (isValidHeaderValue(rewritten)) {
+        return rewritten;
+      }
+    }
+  } catch {
+    // Keep original Location header if unparseable
+  }
+  return locationValue;
 }
 
 function extractRawHostHeader(req: ProxyRequest): string {
@@ -1379,8 +1438,26 @@ export class LiveProxyEngine {
         }
       }
     }
-    if (!locationMatched && proxyHost.forwardPath) {
-      upstreamPath = applyForwardPath(proxyHost.forwardPath, rawUrl);
+    const forwardPathBase = normalizeForwardPathBase(proxyHost.forwardPath);
+    const forwardPathMode: NonNullable<ProxyHost['forwardPathMode']> = proxyHost.forwardPathMode || 'root';
+    let appliedForwardPrefix: string | null = null;
+
+    if (!locationMatched && forwardPathBase) {
+      if (forwardPathMode === 'redirect' && pathname === '/' && (method === 'GET' || method === 'HEAD')) {
+        const safeRaw = rawUrl.replace(/[\r\n\0]/g, '');
+        const qIdx = safeRaw.indexOf('?');
+        const query = qIdx >= 0 ? safeRaw.slice(qIdx) : '';
+        const redirectLocation = `${forwardPathBase}${query}`;
+        res.statusCode = 302;
+        res.setHeader('Location', redirectLocation);
+        res.setHeader('Cache-Control', 'no-store');
+        res.end();
+        return;
+      }
+      upstreamPath = applyForwardPath(forwardPathBase, rawUrl, forwardPathMode);
+      if (forwardPathMode === 'prefix') {
+        appliedForwardPrefix = forwardPathBase;
+      }
     }
 
     const mergedCustomHeaders = {
@@ -1457,6 +1534,10 @@ export class LiveProxyEngine {
     outgoingHeaders['x-real-ip'] = clientIp;
     outgoingHeaders['x-forwarded-proto'] = isTls ? 'https' : 'http';
     outgoingHeaders['x-forwarded-host'] = rawHostHeader || host;
+    outgoingHeaders['x-forwarded-port'] = String(isTls ? this.state.httpsPort || 443 : this.state.httpPort || 80);
+    if (appliedForwardPrefix) {
+      outgoingHeaders['x-forwarded-prefix'] = appliedForwardPrefix;
+    }
 
     for (const [name, value] of Object.entries(mergedCustomHeaders)) {
       if (isValidHeaderName(name) && isValidHeaderValue(value)) {
@@ -1485,9 +1566,20 @@ export class LiveProxyEngine {
         const lower = k.toLowerCase();
         if (HOP_BY_HOP_HEADERS.has(lower)) continue;
         if (v !== undefined) {
-          responseHeaders[k] = v;
-          if (typeof v === 'string' || Array.isArray(v)) {
-            cacheableHeaders[lower] = v;
+          let headerVal: string | string[] = v;
+          if (lower === 'location' && typeof v === 'string') {
+            headerVal = rewriteUpstreamLocation(
+              v,
+              targetScheme,
+              targetHost,
+              targetPort,
+              isTls,
+              rawHostHeader || host
+            );
+          }
+          responseHeaders[k] = headerVal;
+          if (typeof headerVal === 'string' || Array.isArray(headerVal)) {
+            cacheableHeaders[lower] = headerVal;
           }
         }
       }
@@ -1497,9 +1589,11 @@ export class LiveProxyEngine {
           : 'max-age=31536000';
       }
       for (const [name, value] of Object.entries(mergedCustomHeaders)) {
+        const lower = name.toLowerCase();
+        if (lower === 'host') continue; // Never echo Host back as a response header (invalid in HTTP/2)
         if (isValidHeaderName(name) && isValidHeaderValue(value)) {
           responseHeaders[name] = value;
-          cacheableHeaders[name.toLowerCase()] = value;
+          cacheableHeaders[lower] = value;
         }
       }
 
@@ -1713,7 +1807,8 @@ export class LiveProxyEngine {
       }
     }
     if (!wsLocationMatched && proxyHost.forwardPath) {
-      upgradePath = applyForwardPath(proxyHost.forwardPath, rawUrl);
+      const wsForwardMode = proxyHost.forwardPathMode || 'root';
+      upgradePath = applyForwardPath(proxyHost.forwardPath, rawUrl, wsForwardMode);
     }
 
     const connectCb = () => {

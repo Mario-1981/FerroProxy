@@ -3118,6 +3118,11 @@ function buildApp(): express.Express {
       }
       cleanForwardPath = normalizedForwardPath;
     }
+    const cleanForwardPathMode: ProxyHost['forwardPathMode'] = cleanForwardPath
+      ? incoming.forwardPathMode === 'redirect' || incoming.forwardPathMode === 'prefix'
+        ? incoming.forwardPathMode
+        : 'root'
+      : undefined;
     const cleanCustomHeaders: Record<string, string> = {};
     if (incoming.customHeaders && typeof incoming.customHeaders === 'object') {
       for (const [k, v] of Object.entries(incoming.customHeaders)) {
@@ -3190,6 +3195,7 @@ function buildApp(): express.Express {
       forwardHost: String(incoming.forwardHost).trim(),
       forwardPort: Number(incoming.forwardPort),
       forwardPath: cleanForwardPath,
+      forwardPathMode: cleanForwardPathMode,
       customHeaders: cleanCustomHeaders,
       crowdsecEnabled: incoming.crowdsecEnabled !== false,
       geoIp: sanitizedGeoIp,

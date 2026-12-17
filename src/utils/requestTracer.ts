@@ -1223,6 +1223,7 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
   let targetPath = normalizedPath;
   const extraHeaders: Record<string, string> = { ...matchedHost.customHeaders };
 
+  let appliedForwardPrefix: string | null = null;
   if (matchedLocation) {
     targetScheme = matchedLocation.forwardScheme;
     targetHost = matchedLocation.forwardHost;
@@ -1240,8 +1241,42 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
     });
   } else if (matchedHost.forwardPath && matchedHost.forwardPath !== '/') {
     const cleanBase = matchedHost.forwardPath.replace(/\/+$/, '');
-    targetPath =
-      normalizedPath === '/' ? cleanBase : `${cleanBase}${normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`}`;
+    const mode = matchedHost.forwardPathMode || 'root';
+    if (mode === 'redirect' && normalizedPath === '/' && req.method === 'GET') {
+      stages.push({
+        step: '5. Ziel-Pfad Weiterleitung',
+        module: 'src/proxy.rs',
+        status: 'redirect',
+        detail: `Startseite „/“ wird per HTTP 302 auf „${cleanBase}“ umgeleitet (Modus: Startseite umleiten)`,
+      });
+      return {
+        httpStatus: 302,
+        statusText: 'Found',
+        outcome: 'redirected',
+        upstreamUrl: cleanBase,
+        matchedCertificate: matchedCert,
+        matchedHost,
+        matchedRedirection: null,
+        stages,
+        forwardedHeaders: {},
+        responseHeaders: {
+          Server: 'FerroProxy/Rust',
+          Location: cleanBase,
+          'Cache-Control': 'no-store',
+        },
+      };
+    } else if (mode === 'root') {
+      targetPath = normalizedPath === '/' ? cleanBase : normalizedPath;
+    } else if (mode === 'prefix') {
+      const suffix = normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`;
+      targetPath =
+        suffix === '/'
+          ? cleanBase
+          : suffix === cleanBase || suffix.startsWith(`${cleanBase}/`)
+            ? suffix
+            : `${cleanBase}${suffix}`;
+      appliedForwardPrefix = cleanBase;
+    }
   }
 
   if (req.websocketUpgrade && !matchedHost.websocketSupport) {
@@ -1286,6 +1321,9 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
   }
   if (state.geoIp.enabled && state.geoIp.injectCountryHeader && resolvedGeoCountry) {
     forwardedHeaders[state.geoIp.countryHeaderName || 'X-GeoIP-Country'] = resolvedGeoCountry;
+  }
+  if (appliedForwardPrefix) {
+    forwardedHeaders['X-Forwarded-Prefix'] = appliedForwardPrefix;
   }
   Object.assign(forwardedHeaders, ssoInjectedHeaders);
 

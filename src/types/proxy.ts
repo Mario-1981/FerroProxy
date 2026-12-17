@@ -81,6 +81,8 @@ export interface HostGeoIpOverride {
   countries: string[];
 }
 
+export type ForwardPathMode = 'root' | 'redirect' | 'prefix';
+
 export interface ProxyHost {
   id: string;
   domainNames: string[];
@@ -88,6 +90,7 @@ export interface ProxyHost {
   forwardHost: string;
   forwardPort: number;
   forwardPath?: string; // Optionaler Ziel-Pfad auf dem Upstream-Server, z. B. "/status"
+  forwardPathMode?: ForwardPathMode; // 'root' = nur / umschreiben (Standard), 'redirect' = / -> 302 Ziel-Pfad, 'prefix' = Präfix vor alle Pfade
   enabled: boolean;
   certificateId: string | null;
   forceSsl: boolean;

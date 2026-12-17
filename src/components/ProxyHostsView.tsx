@@ -5,6 +5,7 @@ import {
   BotProtectionConfig,
   BotProtectionMode,
   CustomLocation,
+  ForwardPathMode,
   HostGeoIpMode,
   ProxyHost,
   Scheme,
@@ -85,6 +86,7 @@ const createEmptyHost = (): ProxyHost => ({
   forwardHost: '127.0.0.1',
   forwardPort: 8080,
   forwardPath: '',
+  forwardPathMode: 'root',
   enabled: true,
   certificateId: null,
   forceSsl: false,
@@ -140,6 +142,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
       ? {
           ...host,
           forwardPath: host.forwardPath || '',
+          forwardPathMode: host.forwardPathMode || 'root',
           domainNames: [...host.domainNames],
           crowdsecEnabled: host.crowdsecEnabled !== false,
           geoIp: host.geoIp
@@ -200,7 +203,12 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
       }
       normalizedPath = cleaned;
     }
-    onSaveHost({ ...editing, domainNames: domains, forwardPath: normalizedPath });
+    onSaveHost({
+      ...editing,
+      domainNames: domains,
+      forwardPath: normalizedPath,
+      forwardPathMode: normalizedPath ? editing.forwardPathMode || 'root' : undefined,
+    });
     setEditing(null);
   };
 
@@ -556,6 +564,44 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                         : ''}
                     </span>
                   </p>
+
+                  {editing.forwardPath?.trim() && editing.forwardPath.trim() !== '/' && (
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+                      <label className="block">
+                        <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                          Pfad-Verhalten (für Assets &amp; Web-Apps)
+                        </span>
+                        <select
+                          value={editing.forwardPathMode || 'root'}
+                          onChange={(e) =>
+                            setEditing({
+                              ...editing,
+                              forwardPathMode: e.target.value as ForwardPathMode,
+                            })
+                          }
+                          className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                        >
+                          <option value="root">
+                            Nur Startseite (/) → Ziel-Pfad (Empfohlen — /assets, /api, WebSockets bleiben unverändert)
+                          </option>
+                          <option value="redirect">
+                            Startseite (/) per 302 auf Ziel-Pfad umleiten (ideal für SPAs wie Uptime Kuma /status/slug)
+                          </option>
+                          <option value="prefix">
+                            Präfix vor jede Anfrage setzen (für reine Subpath-APIs / Unterordner-Apps)
+                          </option>
+                        </select>
+                      </label>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        {(editing.forwardPathMode || 'root') === 'root' &&
+                          'Anfragen an „/“ werden intern an den Ziel-Pfad geleitet; nachgeladene Dateien wie /assets/..., /api/... oder /socket.io/... gehen direkt an den Upstream, damit die Seite nicht weiß bleibt.'}
+                        {editing.forwardPathMode === 'redirect' &&
+                          'Besucher auf „/“ werden direkt per HTTP 302 auf den Ziel-Pfad weitergeleitet, sodass Client-Router (Vue/React) den Pfad im Browser erkennen und alle Assets normal laden.'}
+                        {editing.forwardPathMode === 'prefix' &&
+                          'Der Ziel-Pfad wird jeder Anfrage vorangestellt (mit Doppel-Präfix-Schutz und X-Forwarded-Prefix Header). Nur wählen, wenn auch alle Assets unter diesem Unterpfad liegen.'}
+                      </p>
+                    </div>
+                  )}
 
                   <label className="block">
                     <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
