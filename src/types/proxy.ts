@@ -89,8 +89,8 @@ export interface ProxyHost {
   forwardScheme: Scheme;
   forwardHost: string;
   forwardPort: number;
-  forwardPath?: string; // Optionaler Ziel-Pfad auf dem Upstream-Server, z. B. "/status"
-  forwardPathMode?: ForwardPathMode; // 'root' = nur / umschreiben (Standard), 'redirect' = / -> 302 Ziel-Pfad, 'prefix' = Präfix vor alle Pfade
+  forwardPath?: string; // Optionaler Ziel-Pfad auf dem Upstream-Server, z. B. "/status/coratis"
+  forwardPathMode?: ForwardPathMode; // 'redirect' = / -> 302 Ziel-Pfad (Standard), 'root' = nur / intern umschreiben, 'prefix' = Präfix vor alle Pfade
   enabled: boolean;
   certificateId: string | null;
   forceSsl: boolean;

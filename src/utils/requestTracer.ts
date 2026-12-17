@@ -1241,7 +1241,7 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
     });
   } else if (matchedHost.forwardPath && matchedHost.forwardPath !== '/') {
     const cleanBase = matchedHost.forwardPath.replace(/\/+$/, '');
-    const mode = matchedHost.forwardPathMode || 'root';
+    const mode = matchedHost.forwardPathMode || 'redirect';
     if (mode === 'redirect' && normalizedPath === '/' && req.method === 'GET') {
       stages.push({
         step: '5. Ziel-Pfad Weiterleitung',

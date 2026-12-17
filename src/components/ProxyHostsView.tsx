@@ -86,7 +86,7 @@ const createEmptyHost = (): ProxyHost => ({
   forwardHost: '127.0.0.1',
   forwardPort: 8080,
   forwardPath: '',
-  forwardPathMode: 'root',
+  forwardPathMode: 'redirect',
   enabled: true,
   certificateId: null,
   forceSsl: false,
@@ -142,7 +142,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
       ? {
           ...host,
           forwardPath: host.forwardPath || '',
-          forwardPathMode: host.forwardPathMode || 'root',
+          forwardPathMode: host.forwardPathMode || 'redirect',
           domainNames: [...host.domainNames],
           crowdsecEnabled: host.crowdsecEnabled !== false,
           geoIp: host.geoIp
@@ -207,7 +207,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
       ...editing,
       domainNames: domains,
       forwardPath: normalizedPath,
-      forwardPathMode: normalizedPath ? editing.forwardPathMode || 'root' : undefined,
+      forwardPathMode: normalizedPath ? editing.forwardPathMode || 'redirect' : undefined,
     });
     setEditing(null);
   };
@@ -375,6 +375,17 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                       <td className="py-3.5 px-4 font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
                         {host.forwardScheme}://{host.forwardHost}:{host.forwardPort}
                         {host.forwardPath || ''}
+                        {host.forwardPath && (
+                          <span className="ml-1.5 font-sans text-[11px] text-slate-500 dark:text-slate-400">
+                            (
+                            {(host.forwardPathMode || 'redirect') === 'redirect'
+                              ? '302'
+                              : host.forwardPathMode === 'root'
+                                ? 'nur /'
+                                : 'Präfix'}
+                            )
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400">
                         {features.join(' · ')}
@@ -572,7 +583,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                           Pfad-Verhalten (für Assets &amp; Web-Apps)
                         </span>
                         <select
-                          value={editing.forwardPathMode || 'root'}
+                          value={editing.forwardPathMode || 'redirect'}
                           onChange={(e) =>
                             setEditing({
                               ...editing,
@@ -581,11 +592,11 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                           }
                           className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                         >
-                          <option value="root">
-                            Nur Startseite (/) → Ziel-Pfad (Empfohlen — /assets, /api, WebSockets bleiben unverändert)
-                          </option>
                           <option value="redirect">
-                            Startseite (/) per 302 auf Ziel-Pfad umleiten (ideal für SPAs wie Uptime Kuma /status/slug)
+                            Startseite (/) per 302 auf Ziel-Pfad umleiten (Empfohlen — für Uptime Kuma, Grafana &amp; SPAs)
+                          </option>
+                          <option value="root">
+                            Nur Startseite (/) intern umschreiben (Browser-URL bleibt /, nur für serverseitiges HTML)
                           </option>
                           <option value="prefix">
                             Präfix vor jede Anfrage setzen (für reine Subpath-APIs / Unterordner-Apps)
@@ -593,10 +604,10 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                         </select>
                       </label>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                        {(editing.forwardPathMode || 'root') === 'root' &&
-                          'Anfragen an „/“ werden intern an den Ziel-Pfad geleitet; nachgeladene Dateien wie /assets/..., /api/... oder /socket.io/... gehen direkt an den Upstream, damit die Seite nicht weiß bleibt.'}
-                        {editing.forwardPathMode === 'redirect' &&
-                          'Besucher auf „/“ werden direkt per HTTP 302 auf den Ziel-Pfad weitergeleitet, sodass Client-Router (Vue/React) den Pfad im Browser erkennen und alle Assets normal laden.'}
+                        {(editing.forwardPathMode || 'redirect') === 'redirect' &&
+                          'Besucher auf „/“ werden direkt per HTTP 302 auf den Ziel-Pfad (z. B. /status/coratis) weitergeleitet, sodass Web-Apps und Client-Router (Vue/React) exakt dort landen und alle /assets/..., /api/... und WebSockets normal laden.'}
+                        {editing.forwardPathMode === 'root' &&
+                          'Anfragen an „/“ werden intern an den Ziel-Pfad geleitet, ohne die Browser-URL zu ändern; nachgeladene Dateien wie /assets/... gehen direkt an den Upstream. Hinweis: SPAs mit eigenem Router wechseln dabei oft zurück auf ihre Startseite.'}
                         {editing.forwardPathMode === 'prefix' &&
                           'Der Ziel-Pfad wird jeder Anfrage vorangestellt (mit Doppel-Präfix-Schutz und X-Forwarded-Prefix Header). Nur wählen, wenn auch alle Assets unter diesem Unterpfad liegen.'}
                       </p>

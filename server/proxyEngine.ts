@@ -215,7 +215,7 @@ function normalizeForwardPathBase(forwardPath: string | undefined): string {
 function applyForwardPath(
   forwardPath: string | undefined,
   rawUrl: string,
-  mode: ProxyHost['forwardPathMode'] = 'root'
+  mode: ProxyHost['forwardPathMode'] = 'redirect'
 ): string {
   const safeBase = normalizeForwardPathBase(forwardPath);
   if (!safeBase) return rawUrl || '/';
@@ -1439,7 +1439,7 @@ export class LiveProxyEngine {
       }
     }
     const forwardPathBase = normalizeForwardPathBase(proxyHost.forwardPath);
-    const forwardPathMode: NonNullable<ProxyHost['forwardPathMode']> = proxyHost.forwardPathMode || 'root';
+    const forwardPathMode: NonNullable<ProxyHost['forwardPathMode']> = proxyHost.forwardPathMode || 'redirect';
     let appliedForwardPrefix: string | null = null;
 
     if (!locationMatched && forwardPathBase) {
@@ -1807,7 +1807,7 @@ export class LiveProxyEngine {
       }
     }
     if (!wsLocationMatched && proxyHost.forwardPath) {
-      const wsForwardMode = proxyHost.forwardPathMode || 'root';
+      const wsForwardMode = proxyHost.forwardPathMode || 'redirect';
       upgradePath = applyForwardPath(proxyHost.forwardPath, rawUrl, wsForwardMode);
     }
 

@@ -3119,9 +3119,9 @@ function buildApp(): express.Express {
       cleanForwardPath = normalizedForwardPath;
     }
     const cleanForwardPathMode: ProxyHost['forwardPathMode'] = cleanForwardPath
-      ? incoming.forwardPathMode === 'redirect' || incoming.forwardPathMode === 'prefix'
+      ? incoming.forwardPathMode === 'root' || incoming.forwardPathMode === 'prefix'
         ? incoming.forwardPathMode
-        : 'root'
+        : 'redirect'
       : undefined;
     const cleanCustomHeaders: Record<string, string> = {};
     if (incoming.customHeaders && typeof incoming.customHeaders === 'object') {
