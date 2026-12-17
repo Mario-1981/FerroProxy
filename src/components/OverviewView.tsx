@@ -202,6 +202,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
                         {host.forwardScheme}://{host.forwardHost}:{host.forwardPort}
+                        {host.forwardPath || ''}
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">
                         {cert

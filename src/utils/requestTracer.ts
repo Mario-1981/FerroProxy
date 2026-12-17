@@ -768,7 +768,7 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
     step: '3. Host-Router',
     module: 'src/proxy.rs',
     status: 'pass',
-    detail: `Proxy-Host „${matchedHost.domainNames.join(', ')}“ gefunden (Upstream ${matchedHost.forwardScheme}://${matchedHost.forwardHost}:${matchedHost.forwardPort})`,
+    detail: `Proxy-Host „${matchedHost.domainNames.join(', ')}“ gefunden (Upstream ${matchedHost.forwardScheme}://${matchedHost.forwardHost}:${matchedHost.forwardPort}${matchedHost.forwardPath || ''})`,
   });
 
   if (req.scheme === 'http' && matchedHost.forceSsl) {
@@ -1238,6 +1238,10 @@ export function traceProxyRequest(state: ProxyState, req: TraceRequest): TraceRe
       status: 'pass',
       detail: `Pfad-Präfix „${matchedLocation.path}“ greift → Weiterleitung an ${targetScheme}://${targetHost}:${targetPort}${targetPath}`,
     });
+  } else if (matchedHost.forwardPath && matchedHost.forwardPath !== '/') {
+    const cleanBase = matchedHost.forwardPath.replace(/\/+$/, '');
+    targetPath =
+      normalizedPath === '/' ? cleanBase : `${cleanBase}${normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`}`;
   }
 
   if (req.websocketUpgrade && !matchedHost.websocketSupport) {

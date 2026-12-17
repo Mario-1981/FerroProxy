@@ -84,6 +84,7 @@ const createEmptyHost = (): ProxyHost => ({
   forwardScheme: 'http',
   forwardHost: '127.0.0.1',
   forwardPort: 8080,
+  forwardPath: '',
   enabled: true,
   certificateId: null,
   forceSsl: false,
@@ -128,7 +129,8 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
       return (
         h.domainNames.some((d) => d.toLowerCase().includes(q)) ||
         h.forwardHost.toLowerCase().includes(q) ||
-        String(h.forwardPort).includes(q)
+        String(h.forwardPort).includes(q) ||
+        (h.forwardPath || '').toLowerCase().includes(q)
       );
     });
   }, [hosts, search, statusFilter]);
@@ -137,6 +139,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
     const target = host
       ? {
           ...host,
+          forwardPath: host.forwardPath || '',
           domainNames: [...host.domainNames],
           crowdsecEnabled: host.crowdsecEnabled !== false,
           geoIp: host.geoIp
@@ -185,7 +188,19 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
       setActiveTab('details');
       return;
     }
-    onSaveHost({ ...editing, domainNames: domains });
+    const rawPath = (editing.forwardPath || '').trim();
+    let normalizedPath: string | undefined;
+    if (rawPath && rawPath !== '/') {
+      const prefixed = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+      const cleaned = prefixed.replace(/\/+$/, '');
+      if (/\s|\?|#|\/\/|\.\./.test(cleaned)) {
+        setErrorMsg('Ungültiger Ziel-Pfad (z. B. /status — ohne Leerzeichen, "?", "#" oder "..").');
+        setActiveTab('details');
+        return;
+      }
+      normalizedPath = cleaned;
+    }
+    onSaveHost({ ...editing, domainNames: domains, forwardPath: normalizedPath });
     setEditing(null);
   };
 
@@ -351,6 +366,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4 font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
                         {host.forwardScheme}://{host.forwardHost}:{host.forwardPort}
+                        {host.forwardPath || ''}
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400">
                         {features.join(' · ')}
@@ -473,7 +489,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                   </label>
 
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                    <label className="sm:col-span-3 block">
+                    <label className="sm:col-span-2 block">
                       <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                         Schema
                       </span>
@@ -488,7 +504,7 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                         <option value="https">https</option>
                       </select>
                     </label>
-                    <label className="sm:col-span-6 block">
+                    <label className="sm:col-span-4 block">
                       <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                         Ziel-Hostname / IP
                       </span>
@@ -496,11 +512,11 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                         type="text"
                         value={editing.forwardHost}
                         onChange={(e) => setEditing({ ...editing, forwardHost: e.target.value })}
-                        placeholder="10.0.1.12 oder backend-service"
+                        placeholder="10.15.0.5"
                         className="w-full px-3.5 py-2 font-mono text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                       />
                     </label>
-                    <label className="sm:col-span-3 block">
+                    <label className="sm:col-span-2 block">
                       <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                         Ziel-Port
                       </span>
@@ -515,7 +531,31 @@ export const ProxyHostsView: React.FC<ProxyHostsViewProps> = ({
                         className="w-full px-3 py-2 font-mono text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                       />
                     </label>
+                    <label className="sm:col-span-4 block">
+                      <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                        Ziel-Pfad (optional)
+                      </span>
+                      <input
+                        type="text"
+                        value={editing.forwardPath || ''}
+                        onChange={(e) => setEditing({ ...editing, forwardPath: e.target.value })}
+                        placeholder="/status"
+                        className="w-full px-3.5 py-2 font-mono text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                      />
+                    </label>
                   </div>
+                  <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 -mt-1.5">
+                    Upstream-Ziel:{' '}
+                    <span className="text-slate-700 dark:text-slate-300">
+                      {editing.forwardScheme}://{editing.forwardHost.trim() || '127.0.0.1'}:
+                      {editing.forwardPort}
+                      {editing.forwardPath?.trim() && editing.forwardPath.trim() !== '/'
+                        ? editing.forwardPath.trim().startsWith('/')
+                          ? editing.forwardPath.trim().replace(/\/+$/, '')
+                          : `/${editing.forwardPath.trim().replace(/\/+$/, '')}`
+                        : ''}
+                    </span>
+                  </p>
 
                   <label className="block">
                     <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">

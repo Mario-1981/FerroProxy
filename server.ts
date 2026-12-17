@@ -3098,6 +3098,26 @@ function buildApp(): express.Express {
       res.status(400).json({ error: 'Ungültiger Ziel-Port (1–65535 erforderlich).' });
       return;
     }
+    const rawForwardPath = typeof incoming.forwardPath === 'string' ? incoming.forwardPath.trim() : '';
+    let cleanForwardPath: string | undefined;
+    if (rawForwardPath && rawForwardPath !== '/') {
+      const withLeadingSlash = rawForwardPath.startsWith('/') ? rawForwardPath : `/${rawForwardPath}`;
+      const normalizedForwardPath = withLeadingSlash.replace(/\/+$/, '');
+      if (
+        normalizedForwardPath.length > 512 ||
+        /[\r\n\0\s?#]/.test(normalizedForwardPath) ||
+        normalizedForwardPath.includes('..') ||
+        normalizedForwardPath.includes('//') ||
+        !/^\/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*$/.test(normalizedForwardPath)
+      ) {
+        res.status(400).json({
+          error:
+            'Ungültiger Ziel-Pfad (muss mit "/" beginnen, z. B. "/status", ohne Leerzeichen, "?" oder "..").',
+        });
+        return;
+      }
+      cleanForwardPath = normalizedForwardPath;
+    }
     const cleanCustomHeaders: Record<string, string> = {};
     if (incoming.customHeaders && typeof incoming.customHeaders === 'object') {
       for (const [k, v] of Object.entries(incoming.customHeaders)) {
@@ -3169,6 +3189,7 @@ function buildApp(): express.Express {
       forwardScheme,
       forwardHost: String(incoming.forwardHost).trim(),
       forwardPort: Number(incoming.forwardPort),
+      forwardPath: cleanForwardPath,
       customHeaders: cleanCustomHeaders,
       crowdsecEnabled: incoming.crowdsecEnabled !== false,
       geoIp: sanitizedGeoIp,

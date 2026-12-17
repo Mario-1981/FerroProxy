@@ -206,6 +206,21 @@ function sanitizePreservePath(rawUrl: string): string {
   return stripped ? `/${stripped}` : '';
 }
 
+function applyForwardPath(forwardPath: string | undefined, rawUrl: string): string {
+  const cleanBase = (forwardPath || '').trim().replace(/\/+$/, '');
+  if (!cleanBase || cleanBase === '/') return rawUrl || '/';
+  const safeBase = cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
+  const safeRaw = rawUrl.replace(/[\r\n\0]/g, '') || '/';
+  const qIdx = safeRaw.indexOf('?');
+  const reqPath = qIdx >= 0 ? safeRaw.slice(0, qIdx) : safeRaw;
+  const query = qIdx >= 0 ? safeRaw.slice(qIdx) : '';
+  if (!reqPath || reqPath === '/') {
+    return `${safeBase}${query}`;
+  }
+  const suffix = reqPath.startsWith('/') ? reqPath : `/${reqPath}`;
+  return `${safeBase}${suffix}${query}`;
+}
+
 function extractRawHostHeader(req: ProxyRequest): string {
   const auth = req.headers[':authority'];
   const host = req.headers.host;
@@ -1346,12 +1361,14 @@ export class LiveProxyEngine {
     let targetHost = proxyHost.forwardHost;
     let targetPort = proxyHost.forwardPort;
     let upstreamPath = rawUrl;
+    let locationMatched = false;
 
     let locationCustomHeaders: Record<string, string> = {};
     if (proxyHost.locations.length > 0) {
       const sorted = [...proxyHost.locations].sort((a, b) => b.path.length - a.path.length);
       const matchedLoc = sorted.find((loc) => pathname.startsWith(loc.path));
       if (matchedLoc) {
+        locationMatched = true;
         targetScheme = matchedLoc.forwardScheme;
         targetHost = matchedLoc.forwardHost;
         targetPort = matchedLoc.forwardPort;
@@ -1361,6 +1378,9 @@ export class LiveProxyEngine {
           upstreamPath = rest.startsWith('/') ? rest : `/${rest}`;
         }
       }
+    }
+    if (!locationMatched && proxyHost.forwardPath) {
+      upstreamPath = applyForwardPath(proxyHost.forwardPath, rawUrl);
     }
 
     const mergedCustomHeaders = {
@@ -1676,18 +1696,28 @@ export class LiveProxyEngine {
     let targetScheme = proxyHost.forwardScheme;
     let targetHost = proxyHost.forwardHost;
     let targetPort = proxyHost.forwardPort;
+    let upgradePath = rawUrl;
+    let wsLocationMatched = false;
     if (proxyHost.locations.length > 0) {
       const sorted = [...proxyHost.locations].sort((a, b) => b.path.length - a.path.length);
       const matchedLoc = sorted.find((loc) => pathname.startsWith(loc.path));
       if (matchedLoc) {
+        wsLocationMatched = true;
         targetScheme = matchedLoc.forwardScheme;
         targetHost = matchedLoc.forwardHost;
         targetPort = matchedLoc.forwardPort;
+        if (matchedLoc.stripPrefix) {
+          const rest = rawUrl.slice(matchedLoc.path.length);
+          upgradePath = rest.startsWith('/') ? rest : `/${rest}`;
+        }
       }
+    }
+    if (!wsLocationMatched && proxyHost.forwardPath) {
+      upgradePath = applyForwardPath(proxyHost.forwardPath, rawUrl);
     }
 
     const connectCb = () => {
-      const safeUpgradePath = rawUrl.replace(/[\r\n\0]/g, '') || '/';
+      const safeUpgradePath = upgradePath.replace(/[\r\n\0]/g, '') || '/';
       const safeMethod = /^[A-Z]+$/.test(req.method || '') ? req.method! : 'GET';
       const lines: string[] = [`${safeMethod} ${safeUpgradePath} HTTP/1.1`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {

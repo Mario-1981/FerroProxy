@@ -87,6 +87,7 @@ export interface ProxyHost {
   forwardScheme: Scheme;
   forwardHost: string;
   forwardPort: number;
+  forwardPath?: string; // Optionaler Ziel-Pfad auf dem Upstream-Server, z. B. "/status"
   enabled: boolean;
   certificateId: string | null;
   forceSsl: boolean;
