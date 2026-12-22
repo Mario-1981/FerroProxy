@@ -145,6 +145,25 @@ interface DnsRecordCleanup {
   zoneId?: string;
   recordId?: string;
   duckDomain?: string;
+  hetznerApi?: 'cloud' | 'legacy';
+  rrName?: string;
+  txtValue?: string;
+}
+
+async function safeReadJson<T>(
+  res: Response
+): Promise<{ data: T | null; isHtml: boolean; rawSnippet: string }> {
+  const text = await res.text();
+  const trimmed = text.trimStart();
+  const isHtml = /^<(?:!doctype|html|head|body)/i.test(trimmed);
+  if (!trimmed || isHtml) {
+    return { data: null, isHtml, rawSnippet: trimmed.slice(0, 120) };
+  }
+  try {
+    return { data: JSON.parse(trimmed) as T, isHtml: false, rawSnippet: '' };
+  } catch {
+    return { data: null, isHtml: false, rawSnippet: trimmed.slice(0, 120) };
+  }
 }
 
 // --- Cloudflare DNS-01 (hardcoded https://api.cloudflare.com/client/v4) ---
@@ -156,6 +175,7 @@ async function cloudflareCreateTxt(
   const cleanDomain = domain.toLowerCase().replace(/^\*\./, '');
   const headers = {
     Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
     'Content-Type': 'application/json',
   };
 
@@ -171,11 +191,12 @@ async function cloudflareCreateTxt(
       );
     }
     if (!res.ok) continue;
-    const json = (await res.json()) as {
+    const parsed = await safeReadJson<{
       success?: boolean;
       result?: Array<{ id?: string; name?: string }>;
-    };
-    if (json.success && json.result && json.result.length > 0 && json.result[0].id) {
+    }>(res);
+    const json = parsed.data;
+    if (json?.success && json.result && json.result.length > 0 && json.result[0].id) {
       zoneId = json.result[0].id;
       break;
     }
@@ -231,81 +252,215 @@ async function cloudflareDeleteTxt(cleanup: DnsRecordCleanup, token: string): Pr
   }
 }
 
-// --- Hetzner DNS-01 (hardcoded https://dns.hetzner.com/api/v1) ---
+// --- Hetzner DNS-01 (Hetzner Cloud Console API https://api.hetzner.cloud/v1 + sicherer Legacy-Fallback) ---
 async function hetznerCreateTxt(
   domain: string,
   txtValue: string,
   token: string
 ): Promise<DnsRecordCleanup> {
   const cleanDomain = domain.toLowerCase().replace(/^\*\./, '');
-  const headers = {
-    'Auth-API-Token': token,
+  const quotedTxt = `"${txtValue.replace(/["\\]/g, '')}"`;
+  const candidates = candidateParentZones(cleanDomain);
+
+  // 1. Primär: Neue Hetzner Cloud Console DNS API (api.hetzner.cloud/v1/zones)
+  const cloudHeaders = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
     'Content-Type': 'application/json',
   };
 
-  let zoneId: string | null = null;
-  let zoneName: string | null = null;
-  for (const candidate of candidateParentZones(cleanDomain)) {
+  let cloudZoneId: string | null = null;
+  let cloudZoneName: string | null = null;
+  let cloudAuthFailed = false;
+
+  for (const candidate of candidates) {
     const res = await fetch(
-      `https://dns.hetzner.com/api/v1/zones?name=${encodeURIComponent(candidate)}`,
-      { headers, signal: AbortSignal.timeout(15_000) }
+      `https://api.hetzner.cloud/v1/zones?name=${encodeURIComponent(candidate)}`,
+      { headers: cloudHeaders, signal: AbortSignal.timeout(15_000) }
     );
     if (res.status === 401 || res.status === 403) {
-      throw new Error('Hetzner DNS API-Token ungültig oder fehlende Berechtigung.');
+      cloudAuthFailed = true;
+      break;
     }
     if (!res.ok) continue;
-    const json = (await res.json()) as {
-      zones?: Array<{ id?: string; name?: string }>;
-    };
-    const found = json.zones?.find((z) => z.name?.toLowerCase() === candidate);
-    if (found?.id && found.name) {
-      zoneId = found.id;
-      zoneName = found.name.toLowerCase();
+    const parsed = await safeReadJson<{
+      zones?: Array<{ id?: number | string; name?: string }>;
+    }>(res);
+    const found = parsed.data?.zones?.find((z) => z.name?.toLowerCase() === candidate);
+    if (found?.id !== undefined && found.name) {
+      cloudZoneId = String(found.id);
+      cloudZoneName = found.name.toLowerCase();
       break;
     }
   }
 
-  if (!zoneId || !zoneName) {
-    throw new Error(`Keine passende Hetzner-DNS-Zone für "${cleanDomain}" gefunden.`);
+  if (cloudZoneId && cloudZoneName) {
+    const relativePrefix =
+      cleanDomain === cloudZoneName
+        ? '_acme-challenge'
+        : `_acme-challenge.${cleanDomain.slice(0, -(cloudZoneName.length + 1))}`;
+
+    const addUrl = `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cloudZoneId)}/rrsets/${encodeURIComponent(relativePrefix)}/TXT/actions/add_records`;
+    let createRes = await fetch(addUrl, {
+      method: 'POST',
+      headers: cloudHeaders,
+      body: JSON.stringify({
+        ttl: 60,
+        records: [{ value: quotedTxt, comment: 'FerroProxy ACME DNS-01' }],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    // Falls RRSet noch nicht existiert und add_records 404 meldet, RRSet direkt anlegen
+    if (createRes.status === 404) {
+      createRes = await fetch(
+        `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cloudZoneId)}/rrsets`,
+        {
+          method: 'POST',
+          headers: cloudHeaders,
+          body: JSON.stringify({
+            name: relativePrefix,
+            type: 'TXT',
+            ttl: 60,
+            records: [{ value: quotedTxt, comment: 'FerroProxy ACME DNS-01' }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        }
+      );
+    }
+
+    const createParsed = await safeReadJson<{
+      error?: { message?: string; code?: string };
+    }>(createRes);
+
+    if (!createRes.ok) {
+      const msg = createParsed.data?.error?.message || `HTTP ${createRes.status}`;
+      throw new Error(
+        `Hetzner Cloud DNS TXT-Eintrag für ${relativePrefix}.${cloudZoneName} fehlgeschlagen: ${msg}`
+      );
+    }
+
+    return {
+      provider: 'hetzner',
+      hetznerApi: 'cloud',
+      zoneId: cloudZoneId,
+      rrName: relativePrefix,
+      txtValue: quotedTxt,
+    };
+  }
+
+  // Wenn Cloud-Token gültig war, aber keine Zone im Projekt gefunden wurde
+  if (!cloudAuthFailed) {
+    throw new Error(
+      `Keine passende DNS-Zone für "${cleanDomain}" in diesem Hetzner-Cloud-Projekt gefunden. Bitte prüfen, ob der API-Token aus dem richtigen Projekt stammt und die Domain dort unter DNS verwaltet wird.`
+    );
+  }
+
+  // 2. Legacy-Fallback (nur falls noch ein altes dns.hetzner.com Auth-API-Token verwendet wird)
+  const legacyHeaders = {
+    'Auth-API-Token': token,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+
+  let legacyZoneId: string | null = null;
+  let legacyZoneName: string | null = null;
+  let legacyReturnedHtml = false;
+
+  for (const candidate of candidates) {
+    const res = await fetch(
+      `https://dns.hetzner.com/api/v1/zones?name=${encodeURIComponent(candidate)}`,
+      { headers: legacyHeaders, signal: AbortSignal.timeout(15_000) }
+    );
+    const parsed = await safeReadJson<{
+      zones?: Array<{ id?: string; name?: string }>;
+    }>(res);
+    if (parsed.isHtml) {
+      legacyReturnedHtml = true;
+      break;
+    }
+    if (res.status === 401 || res.status === 403) {
+      break;
+    }
+    if (!res.ok) continue;
+    const found = parsed.data?.zones?.find((z) => z.name?.toLowerCase() === candidate);
+    if (found?.id && found.name) {
+      legacyZoneId = found.id;
+      legacyZoneName = found.name.toLowerCase();
+      break;
+    }
+  }
+
+  if (!legacyZoneId || !legacyZoneName) {
+    if (legacyReturnedHtml) {
+      throw new Error(
+        'Hetzner DNS API-Token wurde abgelehnt und die alte DNS Console (dns.hetzner.com) antwortet nur noch mit HTML. Bitte einen API-Token aus der Hetzner Cloud Console (Projekt → Sicherheit → API-Tokens mit „Lesen & Schreiben“) verwenden.'
+      );
+    }
+    throw new Error(
+      'Hetzner DNS API-Token ungültig oder fehlende Berechtigung. Bitte in der Hetzner Cloud Console (Projekt → Sicherheit → API-Tokens) einen Token mit „Lesen & Schreiben“ erstellen.'
+    );
   }
 
   const relativePrefix =
-    cleanDomain === zoneName
+    cleanDomain === legacyZoneName
       ? '_acme-challenge'
-      : `_acme-challenge.${cleanDomain.slice(0, -(zoneName.length + 1))}`;
+      : `_acme-challenge.${cleanDomain.slice(0, -(legacyZoneName.length + 1))}`;
 
   const createRes = await fetch('https://dns.hetzner.com/api/v1/records', {
     method: 'POST',
-    headers,
+    headers: legacyHeaders,
     body: JSON.stringify({
-      zone_id: zoneId,
+      zone_id: legacyZoneId,
       type: 'TXT',
       name: relativePrefix,
-      value: `"${txtValue}"`,
+      value: quotedTxt,
       ttl: 60,
     }),
     signal: AbortSignal.timeout(15_000),
   });
-  const createJson = (await createRes.json().catch(() => ({}))) as {
+  const createParsed = await safeReadJson<{
     record?: { id?: string };
     error?: { message?: string };
-  };
-  if (!createRes.ok || !createJson.record?.id) {
-    const msg = createJson.error?.message || `HTTP ${createRes.status}`;
+  }>(createRes);
+  if (!createRes.ok || !createParsed.data?.record?.id) {
+    const msg = createParsed.isHtml
+      ? 'Hetzner Legacy-API liefert HTML statt JSON (bitte Hetzner Cloud API-Token nutzen)'
+      : createParsed.data?.error?.message || `HTTP ${createRes.status}`;
     throw new Error(`Hetzner TXT-Eintrag fehlgeschlagen: ${msg}`);
   }
 
-  return { provider: 'hetzner', recordId: createJson.record.id };
+  return { provider: 'hetzner', hetznerApi: 'legacy', recordId: createParsed.data.record.id };
 }
 
 async function hetznerDeleteTxt(cleanup: DnsRecordCleanup, token: string): Promise<void> {
-  if (!cleanup.recordId) return;
   try {
+    if (cleanup.hetznerApi === 'cloud') {
+      if (!cleanup.zoneId || !cleanup.rrName || !cleanup.txtValue) return;
+      await fetch(
+        `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cleanup.zoneId)}/rrsets/${encodeURIComponent(cleanup.rrName)}/TXT/actions/remove_records`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            records: [{ value: cleanup.txtValue }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        }
+      );
+      return;
+    }
+
+    if (!cleanup.recordId) return;
     await fetch(
       `https://dns.hetzner.com/api/v1/records/${encodeURIComponent(cleanup.recordId)}`,
       {
         method: 'DELETE',
-        headers: { 'Auth-API-Token': token },
+        headers: { 'Auth-API-Token': token, Accept: 'application/json' },
         signal: AbortSignal.timeout(15_000),
       }
     );

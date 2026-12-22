@@ -1301,7 +1301,7 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                           className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                         >
                           <option value="cloudflare">Cloudflare (API-Token: Zone:Read + DNS:Edit)</option>
-                          <option value="hetzner">Hetzner DNS (Auth-API-Token)</option>
+                          <option value="hetzner">Hetzner Cloud DNS (API-Token: Lesen &amp; Schreiben)</option>
                           <option value="duckdns">DuckDNS (Account-Token)</option>
                         </select>
                       </label>
@@ -1314,10 +1314,19 @@ curl -i -H "Authorization: Bearer ${snippetToken}" \\
                           autoComplete="off"
                           value={dnsToken}
                           onChange={(e) => setDnsToken(e.target.value)}
-                          placeholder="API-Token eingeben (wird nur serverseitig gespeichert)"
+                          placeholder={
+                            dnsProvider === 'hetzner'
+                              ? 'Hetzner Cloud API-Token (Projekt → Sicherheit → API-Tokens)'
+                              : 'API-Token eingeben (wird nur serverseitig gespeichert)'
+                          }
                           className="w-full px-3.5 py-2 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                         />
                       </label>
+                      {dnsProvider === 'hetzner' && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Nutzt automatisch die neue Hetzner Cloud DNS-API (<span className="font-mono">api.hetzner.cloud/v1</span>) — API-Token unter <span className="font-medium text-slate-700 dark:text-slate-300">Hetzner Cloud Console → Projekt → Sicherheit → API-Tokens</span> mit Berechtigung <span className="font-medium text-slate-700 dark:text-slate-300">Lesen &amp; Schreiben</span> erstellen.
+                        </p>
+                      )}
                     </div>
                   )}
 
