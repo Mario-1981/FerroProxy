@@ -1,5 +1,6 @@
 import * as acme from 'acme-client';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
 import type { AcmeChallenge, DnsProvider } from '../src/types/proxy.ts';
@@ -166,6 +167,216 @@ async function safeReadJson<T>(
   }
 }
 
+let hetznerWriteChain: Promise<void> = Promise.resolve();
+
+function withHetznerWriteLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = hetznerWriteChain.then(task, task);
+  hetznerWriteChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function waitForHetznerCloudAction(
+  actionId: number | string | undefined,
+  headers: Record<string, string>
+): Promise<void> {
+  if (actionId === undefined || actionId === null || actionId === '') return;
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(
+        `https://api.hetzner.cloud/v1/actions/${encodeURIComponent(String(actionId))}`,
+        { headers, signal: AbortSignal.timeout(10_000) }
+      );
+      if (!res.ok) return;
+      const parsed = await safeReadJson<{
+        action?: { status?: string; error?: { message?: string } | null };
+      }>(res);
+      const status = parsed.data?.action?.status;
+      if (status === 'success') return;
+      if (status === 'error') {
+        const msg = parsed.data?.action?.error?.message || 'Hetzner Cloud DNS Aktion fehlgeschlagen';
+        throw new Error(msg);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Hetzner Cloud DNS Aktion')) {
+        throw err;
+      }
+      return;
+    }
+    await sleep(1_000);
+  }
+}
+
+interface AuthoritativeNsTarget {
+  host: string;
+  ip: string;
+}
+
+async function discoverAuthoritativeNameservers(cleanDomain: string): Promise<AuthoritativeNsTarget[]> {
+  let nsHosts: string[] = [];
+  for (const candidate of candidateParentZones(cleanDomain)) {
+    try {
+      const found = await dns.resolveNs(candidate);
+      if (found.length > 0) {
+        nsHosts = [...new Set(found.map((h) => h.replace(/\.$/, '').toLowerCase()))].slice(0, 6);
+        break;
+      }
+    } catch {
+      // Try parent zone
+    }
+  }
+  if (nsHosts.length === 0) return [];
+
+  const targets: AuthoritativeNsTarget[] = [];
+  for (const host of nsHosts) {
+    try {
+      const v4 = await dns.resolve4(host);
+      if (v4.length > 0) {
+        targets.push({ host, ip: v4[0] });
+        continue;
+      }
+    } catch {
+      // Fallback to IPv6
+    }
+    try {
+      const v6 = await dns.resolve6(host);
+      if (v6.length > 0) {
+        targets.push({ host, ip: v6[0] });
+      }
+    } catch {
+      // Skip unresolvable NS
+    }
+  }
+  return targets;
+}
+
+async function queryTxtFromNameserver(
+  nsIp: string,
+  fqdn: string
+): Promise<{ reachable: boolean; values: string[] }> {
+  const resolver = new dns.Resolver({ timeout: 4_000, tries: 1 });
+  try {
+    resolver.setServers([nsIp]);
+    const rows = await resolver.resolveTxt(fqdn);
+    return { reachable: true, values: rows.map((chunks) => chunks.join('')) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOTFOUND' || code === 'ENODATA') {
+      return { reachable: true, values: [] };
+    }
+    return { reachable: false, values: [] };
+  }
+}
+
+function unquoteDnsTxt(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/"\s+"/g, '')
+      .replace(/\\"/g, '"');
+  }
+  return trimmed;
+}
+
+async function queryTxtViaDoh(endpoint: 'cloudflare' | 'google', fqdn: string): Promise<string[] | null> {
+  const url =
+    endpoint === 'cloudflare'
+      ? `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(fqdn)}&type=TXT`
+      : `https://dns.google/resolve?name=${encodeURIComponent(fqdn)}&type=TXT`;
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/dns-json' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return null;
+    const parsed = await safeReadJson<{
+      Answer?: Array<{ type?: number; data?: string }>;
+    }>(res);
+    if (!parsed.data) return null;
+    const answers = parsed.data.Answer || [];
+    return answers
+      .filter((a) => a.type === 16 && typeof a.data === 'string')
+      .map((a) => unquoteDnsTxt(a.data!));
+  } catch {
+    return null;
+  }
+}
+
+async function waitForDnsTxtPropagation(
+  domain: string,
+  expectedTxt: string,
+  options: { fallbackWaitMs: number; maxWaitMs?: number; settleBufferMs?: number }
+): Promise<void> {
+  const cleanDomain = domain.toLowerCase().replace(/^\*\./, '');
+  const recordFqdn = `_acme-challenge.${cleanDomain}`;
+  const maxWaitMs = options.maxWaitMs ?? 90_000;
+  const settleBufferMs = options.settleBufferMs ?? 10_000;
+
+  const nsTargets = await discoverAuthoritativeNameservers(cleanDomain);
+  const startMs = Date.now();
+  const deadline = startMs + maxWaitMs;
+  let directNsBlocked = nsTargets.length === 0;
+  let dohUnavailable = false;
+
+  // Kurzer initialer Vorsprung, bevor die erste Abfrage rausgeht
+  await sleep(3_000);
+
+  while (Date.now() < deadline) {
+    if (!directNsBlocked && nsTargets.length > 0) {
+      const checks = await Promise.all(
+        nsTargets.map(async (target) => ({
+          target,
+          result: await queryTxtFromNameserver(target.ip, recordFqdn),
+        }))
+      );
+      const reachable = checks.filter((c) => c.result.reachable);
+      const matched = reachable.filter((c) => c.result.values.includes(expectedTxt));
+
+      if (reachable.length === 0) {
+        directNsBlocked = true;
+      } else if (matched.length === reachable.length && reachable.length >= nsTargets.length) {
+        console.log(
+          `[FerroProxy] DNS-01 TXT für ${recordFqdn} auf allen ${matched.length}/${nsTargets.length} autoritativen Nameservern bestätigt (${nsTargets.map((n) => n.host).join(', ')}) — warte ${Math.round(settleBufferMs / 1000)}s auf globale Anycast-Konvergenz...`
+        );
+        await sleep(settleBufferMs);
+        return;
+      }
+    }
+
+    if (directNsBlocked && !dohUnavailable) {
+      const [cf, gg] = await Promise.all([
+        queryTxtViaDoh('cloudflare', recordFqdn),
+        queryTxtViaDoh('google', recordFqdn),
+      ]);
+      if (cf === null && gg === null) {
+        dohUnavailable = true;
+      } else if (cf !== null && gg !== null && cf.includes(expectedTxt) && gg.includes(expectedTxt)) {
+        console.log(
+          `[FerroProxy] DNS-01 TXT für ${recordFqdn} über Cloudflare & Google DoH bestätigt — warte ${Math.round(settleBufferMs / 1000)}s auf Anycast-Konvergenz...`
+        );
+        await sleep(settleBufferMs);
+        return;
+      }
+    }
+
+    if (directNsBlocked && dohUnavailable) {
+      const remaining = Math.max(0, options.fallbackWaitMs - (Date.now() - startMs));
+      if (remaining > 0) await sleep(remaining);
+      return;
+    }
+
+    await sleep(4_000);
+  }
+
+  console.warn(
+    `[FerroProxy] DNS-01 Propagierungs-Timeout (${Math.round(maxWaitMs / 1000)}s) für ${recordFqdn} erreicht — starte Let's Encrypt Prüfung trotzdem.`
+  );
+}
+
 // --- Cloudflare DNS-01 (hardcoded https://api.cloudflare.com/client/v4) ---
 async function cloudflareCreateTxt(
   domain: string,
@@ -300,45 +511,72 @@ async function hetznerCreateTxt(
         ? '_acme-challenge'
         : `_acme-challenge.${cleanDomain.slice(0, -(cloudZoneName.length + 1))}`;
 
-    const addUrl = `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cloudZoneId)}/rrsets/${encodeURIComponent(relativePrefix)}/TXT/actions/add_records`;
-    let createRes = await fetch(addUrl, {
-      method: 'POST',
-      headers: cloudHeaders,
-      body: JSON.stringify({
-        ttl: 60,
-        records: [{ value: quotedTxt, comment: 'FerroProxy ACME DNS-01' }],
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
+    const zoneIdForMutation = cloudZoneId;
+    const zoneNameForMutation = cloudZoneName;
 
-    // Falls RRSet noch nicht existiert und add_records 404 meldet, RRSet direkt anlegen
-    if (createRes.status === 404) {
-      createRes = await fetch(
-        `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cloudZoneId)}/rrsets`,
-        {
+    await withHetznerWriteLock(async () => {
+      const addUrl = `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(zoneIdForMutation)}/rrsets/${encodeURIComponent(relativePrefix)}/TXT/actions/add_records`;
+      let createRes: Response | null = null;
+      let createParsed: {
+        data: { action?: { id?: number | string }; error?: { message?: string; code?: string } } | null;
+        isHtml: boolean;
+        rawSnippet: string;
+      } = { data: null, isHtml: false, rawSnippet: '' };
+
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        createRes = await fetch(addUrl, {
           method: 'POST',
           headers: cloudHeaders,
           body: JSON.stringify({
-            name: relativePrefix,
-            type: 'TXT',
             ttl: 60,
             records: [{ value: quotedTxt, comment: 'FerroProxy ACME DNS-01' }],
           }),
           signal: AbortSignal.timeout(15_000),
+        });
+
+        // Falls RRSet noch nicht existiert und add_records 404 meldet, RRSet direkt anlegen
+        if (createRes.status === 404) {
+          createRes = await fetch(
+            `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(zoneIdForMutation)}/rrsets`,
+            {
+              method: 'POST',
+              headers: cloudHeaders,
+              body: JSON.stringify({
+                name: relativePrefix,
+                type: 'TXT',
+                ttl: 60,
+                records: [{ value: quotedTxt, comment: 'FerroProxy ACME DNS-01' }],
+              }),
+              signal: AbortSignal.timeout(15_000),
+            }
+          );
         }
-      );
-    }
 
-    const createParsed = await safeReadJson<{
-      error?: { message?: string; code?: string };
-    }>(createRes);
+        createParsed = await safeReadJson<{
+          action?: { id?: number | string };
+          error?: { message?: string; code?: string };
+        }>(createRes);
 
-    if (!createRes.ok) {
-      const msg = createParsed.data?.error?.message || `HTTP ${createRes.status}`;
-      throw new Error(
-        `Hetzner Cloud DNS TXT-Eintrag für ${relativePrefix}.${cloudZoneName} fehlgeschlagen: ${msg}`
-      );
-    }
+        if (createRes.ok) break;
+        const retryable =
+          createRes.status === 409 ||
+          createRes.status === 429 ||
+          createRes.status === 503 ||
+          createParsed.data?.error?.code === 'locked' ||
+          createParsed.data?.error?.code === 'conflict';
+        if (!retryable || attempt === 3) break;
+        await sleep(2_000 * attempt);
+      }
+
+      if (!createRes || !createRes.ok) {
+        const msg = createParsed.data?.error?.message || `HTTP ${createRes?.status ?? 'unbekannt'}`;
+        throw new Error(
+          `Hetzner Cloud DNS TXT-Eintrag für ${relativePrefix}.${zoneNameForMutation} fehlgeschlagen: ${msg}`
+        );
+      }
+
+      await waitForHetznerCloudAction(createParsed.data?.action?.id, cloudHeaders);
+    });
 
     return {
       provider: 'hetzner',
@@ -437,21 +675,28 @@ async function hetznerDeleteTxt(cleanup: DnsRecordCleanup, token: string): Promi
   try {
     if (cleanup.hetznerApi === 'cloud') {
       if (!cleanup.zoneId || !cleanup.rrName || !cleanup.txtValue) return;
-      await fetch(
-        `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cleanup.zoneId)}/rrsets/${encodeURIComponent(cleanup.rrName)}/TXT/actions/remove_records`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            records: [{ value: cleanup.txtValue }],
-          }),
-          signal: AbortSignal.timeout(15_000),
+      const cloudHeaders = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
+      await withHetznerWriteLock(async () => {
+        const res = await fetch(
+          `https://api.hetzner.cloud/v1/zones/${encodeURIComponent(cleanup.zoneId!)}/rrsets/${encodeURIComponent(cleanup.rrName!)}/TXT/actions/remove_records`,
+          {
+            method: 'POST',
+            headers: cloudHeaders,
+            body: JSON.stringify({
+              records: [{ value: cleanup.txtValue }],
+            }),
+            signal: AbortSignal.timeout(15_000),
+          }
+        );
+        if (res.ok) {
+          const parsed = await safeReadJson<{ action?: { id?: number | string } }>(res);
+          await waitForHetznerCloudAction(parsed.data?.action?.id, cloudHeaders).catch(() => undefined);
         }
-      );
+      });
       return;
     }
 
@@ -666,9 +911,13 @@ export async function issueAcmeCertificate(params: IssueAcmeParams): Promise<Iss
             );
             activeDnsCleanups.set(ch.token, cleanup);
             console.log(
-              `[FerroProxy] Cloudflare DNS-01 TXT gesetzt für ${authz.identifier.value} — warte 15s auf DNS-Propagierung...`
+              `[FerroProxy] Cloudflare DNS-01 TXT gesetzt für ${authz.identifier.value} — prüfe Propagierung auf autoritativen Nameservern...`
             );
-            await sleep(15_000);
+            await waitForDnsTxtPropagation(authz.identifier.value, keyAuthorization, {
+              fallbackWaitMs: 20_000,
+              maxWaitMs: 75_000,
+              settleBufferMs: 6_000,
+            });
           } else if (dnsProvider === 'hetzner') {
             cleanup = await hetznerCreateTxt(
               authz.identifier.value,
@@ -677,9 +926,13 @@ export async function issueAcmeCertificate(params: IssueAcmeParams): Promise<Iss
             );
             activeDnsCleanups.set(ch.token, cleanup);
             console.log(
-              `[FerroProxy] Hetzner DNS-01 TXT gesetzt für ${authz.identifier.value} — warte 20s auf DNS-Propagierung...`
+              `[FerroProxy] Hetzner DNS-01 TXT gesetzt für ${authz.identifier.value} — prüfe Propagierung auf allen autoritativen Nameservern...`
             );
-            await sleep(20_000);
+            await waitForDnsTxtPropagation(authz.identifier.value, keyAuthorization, {
+              fallbackWaitMs: 35_000,
+              maxWaitMs: 90_000,
+              settleBufferMs: 12_000,
+            });
           } else if (dnsProvider === 'duckdns') {
             cleanup = await duckdnsCreateTxt(
               authz.identifier.value,
@@ -688,9 +941,13 @@ export async function issueAcmeCertificate(params: IssueAcmeParams): Promise<Iss
             );
             activeDnsCleanups.set(ch.token, cleanup);
             console.log(
-              `[FerroProxy] DuckDNS TXT gesetzt für ${authz.identifier.value} — warte 15s auf DNS-Propagierung...`
+              `[FerroProxy] DuckDNS TXT gesetzt für ${authz.identifier.value} — prüfe DNS-Propagierung...`
             );
-            await sleep(15_000);
+            await waitForDnsTxtPropagation(authz.identifier.value, keyAuthorization, {
+              fallbackWaitMs: 20_000,
+              maxWaitMs: 75_000,
+              settleBufferMs: 6_000,
+            });
           }
         }
       },
@@ -700,19 +957,9 @@ export async function issueAcmeCertificate(params: IssueAcmeParams): Promise<Iss
           activeHttpTokens.delete(ch.token);
           return;
         }
-        if (ch.type === 'dns-01' && dnsToken) {
-          const cleanup = activeDnsCleanups.get(ch.token);
-          activeDnsCleanups.delete(ch.token);
-          if (!cleanup) return;
-          const cleanToken = dnsToken.trim();
-          if (cleanup.provider === 'cloudflare') {
-            await cloudflareDeleteTxt(cleanup, cleanToken);
-          } else if (cleanup.provider === 'hetzner') {
-            await hetznerDeleteTxt(cleanup, cleanToken);
-          } else if (cleanup.provider === 'duckdns') {
-            await duckdnsDeleteTxt(cleanup, cleanToken);
-          }
-        }
+        // DNS-01 TXT-Einträge erst nach Abschluss ALLER Autorisierungen im finally-Block löschen,
+        // damit parallele Challenges auf derselben Domain (z. B. syventus.net + *.syventus.net)
+        // während der Secondary Validation nicht gegenseitig aus dem RRSet entfernt werden.
       },
     });
 

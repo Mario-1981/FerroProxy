@@ -1697,7 +1697,7 @@ export class LiveProxyEngine {
       method,
       headers: outgoingHeaders,
       maxHeaderSize: PROXY_MAX_HEADER_SIZE,
-      timeout: 60_000,
+      timeout: 180_000,
       ...(targetScheme === 'https' ? { rejectUnauthorized: false } : {}),
     };
 
