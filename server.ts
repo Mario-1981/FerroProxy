@@ -5150,18 +5150,69 @@ export class ErrorOverlay {}
 
   await proxyEngine.syncFromState(state, certPemStore);
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`FerroProxy Admin-UI & API läuft auf http://0.0.0.0:${PORT}`);
-    if (persistence.isActive()) {
-      console.log(`[FerroProxy] Persistente Speicherung aktiv: ${persistence.dataDir}/config`);
+  let httpServerV6: http.Server | null = null;
+  const isBindV6Only = (() => {
+    try {
+      return fs.readFileSync('/proc/sys/net/ipv6/bindv6only', 'utf8').trim() === '1';
+    } catch {
+      return false;
     }
-    if (is2faEmergencyBypassActive()) {
-      const scoped = (process.env.FERROPROXY_DISABLE_2FA_EMAIL || '').trim();
-      console.warn(
-        `[SICHERHEITSHINWEIS] FERROPROXY_DISABLE_2FA ist aktiv (${scoped ? `Konto: ${scoped}` : 'alle Admin-Konten'}). Nach der 2FA-Wiederherstellung Variable sofort entfernen und Server neu starten!`
-      );
+  })();
+
+  const listenServer = (srv: http.Server, opts: { port: number; host: string; ipv6Only?: boolean }) =>
+    new Promise<NodeJS.ErrnoException | null>((resolve) => {
+      const onError = (err: NodeJS.ErrnoException) => resolve(err);
+      srv.once('error', onError);
+      srv.listen(opts, () => {
+        srv.removeListener('error', onError);
+        resolve(null);
+      });
+    });
+
+  const isIpv6Unsupported = (err: NodeJS.ErrnoException | null) => {
+    const code = err?.code;
+    return (
+      code === 'EAFNOSUPPORT' ||
+      code === 'EADDRNOTAVAIL' ||
+      code === 'EINVAL' ||
+      code === 'EPROTONOSUPPORT'
+    );
+  };
+
+  let adminListenLabel = `http://0.0.0.0:${PORT} (IPv4)`;
+  if (!isBindV6Only) {
+    const dualErr = await listenServer(httpServer, { port: PORT, host: '::', ipv6Only: false });
+    if (!dualErr) {
+      adminListenLabel = `http://[::]:${PORT} (IPv4 + IPv6 Dual-Stack)`;
+    } else if (isIpv6Unsupported(dualErr)) {
+      const v4Err = await listenServer(httpServer, { port: PORT, host: '0.0.0.0' });
+      if (v4Err) throw v4Err;
+    } else {
+      throw dualErr;
     }
-  });
+  } else {
+    const v4Err = await listenServer(httpServer, { port: PORT, host: '0.0.0.0' });
+    if (v4Err) throw v4Err;
+    const companionV6 = http.createServer({ maxHeaderSize: 65536 }, app);
+    const v6Err = await listenServer(companionV6, { port: PORT, host: '::', ipv6Only: true });
+    if (!v6Err) {
+      httpServerV6 = companionV6;
+      adminListenLabel = `http://0.0.0.0:${PORT} + http://[::]:${PORT} (IPv4 + IPv6)`;
+    } else if (!isIpv6Unsupported(v6Err)) {
+      console.warn(`[FerroProxy] Admin-UI IPv6-Bind (:::${PORT}) fehlgeschlagen: ${v6Err.message}`);
+    }
+  }
+
+  console.log(`FerroProxy Admin-UI & API läuft auf ${adminListenLabel}`);
+  if (persistence.isActive()) {
+    console.log(`[FerroProxy] Persistente Speicherung aktiv: ${persistence.dataDir}/config`);
+  }
+  if (is2faEmergencyBypassActive()) {
+    const scoped = (process.env.FERROPROXY_DISABLE_2FA_EMAIL || '').trim();
+    console.warn(
+      `[SICHERHEITSHINWEIS] FERROPROXY_DISABLE_2FA ist aktiv (${scoped ? `Konto: ${scoped}` : 'alle Admin-Konten'}). Nach der 2FA-Wiederherstellung Variable sofort entfernen und Server neu starten!`
+    );
+  }
 
   let autoRenewTimer: NodeJS.Timeout | null = null;
   let initialRenewTimer: NodeJS.Timeout | null = null;
@@ -5282,6 +5333,9 @@ export class ErrorOverlay {}
     if (dailyGeoIpTimer) clearInterval(dailyGeoIpTimer);
     if (certSyncTimer) clearInterval(certSyncTimer);
     await proxyEngine.stop();
+    if (httpServerV6) {
+      await new Promise<void>((resolve) => httpServerV6!.close(() => resolve()));
+    }
     httpServer.close(() => process.exit(0));
   };
   process.once('SIGTERM', () => void shutdown());

@@ -75,6 +75,96 @@ function normalizeIp(raw: string | undefined): string {
   return s;
 }
 
+function stripIpv6Brackets(host: string): string {
+  return host.trim().replace(/^\[|\]$/g, '');
+}
+
+function isIpv6UnsupportedError(err: NodeJS.ErrnoException | null | undefined): boolean {
+  const code = err?.code;
+  return (
+    code === 'EAFNOSUPPORT' ||
+    code === 'EADDRNOTAVAIL' ||
+    code === 'EINVAL' ||
+    code === 'EPROTONOSUPPORT'
+  );
+}
+
+function isSystemBindV6Only(): boolean {
+  try {
+    return fs.readFileSync('/proc/sys/net/ipv6/bindv6only', 'utf8').trim() === '1';
+  } catch {
+    return false;
+  }
+}
+
+function listenNetServerOnce(
+  srv: net.Server,
+  opts: net.ListenOptions
+): Promise<NodeJS.ErrnoException | null> {
+  return new Promise((resolve) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      resolve(err);
+    };
+    srv.once('error', onError);
+    srv.listen(opts, () => {
+      srv.removeListener('error', onError);
+      resolve(null);
+    });
+  });
+}
+
+async function bindDualStackServers<T extends net.Server>(
+  createServer: () => T,
+  port: number,
+  label: string
+): Promise<{ servers: T[]; mode: 'dual-stack' | 'v4+v6' | 'ipv4-only'; error: string | null }> {
+  const attachRuntimeErrorLogger = (srv: T) => {
+    srv.on('error', (err) => {
+      console.warn(`[FerroProxy] ${label} Fehler:`, err.message);
+    });
+  };
+
+  if (!isSystemBindV6Only()) {
+    const dual = createServer();
+    const errDual = await listenNetServerOnce(dual, { port, host: '::', ipv6Only: false });
+    if (!errDual) {
+      attachRuntimeErrorLogger(dual);
+      return { servers: [dual], mode: 'dual-stack', error: null };
+    }
+    if (!isIpv6UnsupportedError(errDual)) {
+      return { servers: [], mode: 'dual-stack', error: formatBindError(port, errDual) };
+    }
+
+    // Kernel/Container ohne IPv6 — sauberer Fallback auf IPv4
+    const v4 = createServer();
+    const errV4 = await listenNetServerOnce(v4, { port, host: '0.0.0.0' });
+    if (!errV4) {
+      attachRuntimeErrorLogger(v4);
+      return { servers: [v4], mode: 'ipv4-only', error: null };
+    }
+    return { servers: [], mode: 'ipv4-only', error: formatBindError(port, errV4) };
+  }
+
+  // Host mit sysctl net.ipv6.bindv6only=1: separate IPv4- und IPv6-Sockets binden
+  const v4 = createServer();
+  const errV4 = await listenNetServerOnce(v4, { port, host: '0.0.0.0' });
+  if (errV4) {
+    return { servers: [], mode: 'v4+v6', error: formatBindError(port, errV4) };
+  }
+  attachRuntimeErrorLogger(v4);
+
+  const v6 = createServer();
+  const errV6 = await listenNetServerOnce(v6, { port, host: '::', ipv6Only: true });
+  if (!errV6) {
+    attachRuntimeErrorLogger(v6);
+    return { servers: [v4, v6], mode: 'v4+v6', error: null };
+  }
+  if (!isIpv6UnsupportedError(errV6)) {
+    console.warn(`[FerroProxy] ${label} IPv6-Bind (:::${port}) fehlgeschlagen: ${errV6.message} — laufe weiter auf IPv4`);
+  }
+  return { servers: [v4], mode: 'ipv4-only', error: null };
+}
+
 function parseIpv4(ip: string): number | null {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
@@ -456,8 +546,8 @@ export class LiveProxyEngine {
   private state: ProxyState;
   private certPems: Map<string, CertPemRecord>;
 
-  private httpServer: http.Server | null = null;
-  private httpsServer: http2.Http2SecureServer | https.Server | null = null;
+  private httpServers: http.Server[] = [];
+  private httpsServers: Array<http2.Http2SecureServer | https.Server> = [];
   private httpStatus: ProxyListenerStatus = { port: 80, listening: false, error: null };
   private httpsStatus: ProxyListenerStatus = { port: 443, listening: false, error: null };
   private activeHttpPort: number | null = null;
@@ -659,56 +749,59 @@ export class LiveProxyEngine {
     });
   }
 
+  private async closeHttpServers(
+    servers: Array<http.Server | https.Server | http2.Http2SecureServer>
+  ): Promise<void> {
+    for (const srv of servers) {
+      await this.closeHttpServer(srv);
+    }
+  }
+
   private async reconcileHttpListener(port: number): Promise<void> {
-    if (this.httpServer && this.httpStatus.listening && this.activeHttpPort === port) {
+    if (this.httpServers.length > 0 && this.httpStatus.listening && this.activeHttpPort === port) {
       return;
     }
-    await this.closeHttpServer(this.httpServer);
-    this.httpServer = null;
+    await this.closeHttpServers(this.httpServers);
+    this.httpServers = [];
     this.activeHttpPort = null;
 
-    const srv = http.createServer({ maxHeaderSize: PROXY_MAX_HEADER_SIZE }, (req, res) => {
-      void this.handleHttpRequest(req, res, false).catch((err: unknown) => {
-        console.error('[FerroProxy] HTTP-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
-        if (!res.headersSent) {
-          res.statusCode = 500;
-          res.end('500 Internal Proxy Error');
-        }
-      });
-    });
-    srv.on('upgrade', (req, socket, head) => {
-      void this.handleUpgrade(req, socket as net.Socket, head, false);
-    });
-
-    await new Promise<void>((resolve) => {
-      const onError = (err: NodeJS.ErrnoException) => {
-        const msg = formatBindError(port, err);
-        console.warn(`[FerroProxy] HTTP-Proxy: ${msg}`);
-        this.httpStatus = { port, listening: false, error: msg };
-        this.httpServer = null;
-        resolve();
-      };
-      srv.once('error', onError);
-      srv.listen(port, '0.0.0.0', () => {
-        srv.removeListener('error', onError);
-        srv.on('error', (err) => {
-          console.warn('[FerroProxy] HTTP-Listener Fehler:', err.message);
+    const createHttpSrv = () => {
+      const srv = http.createServer({ maxHeaderSize: PROXY_MAX_HEADER_SIZE }, (req, res) => {
+        void this.handleHttpRequest(req, res, false).catch((err: unknown) => {
+          console.error('[FerroProxy] HTTP-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
+          if (!res.headersSent) {
+            res.statusCode = 500;
+            res.end('500 Internal Proxy Error');
+          }
         });
-        this.httpServer = srv;
-        this.activeHttpPort = port;
-        this.httpStatus = { port, listening: true, error: null };
-        console.log(`[FerroProxy] Live HTTP-Proxy aktiv auf Port :${port}`);
-        resolve();
       });
-    });
+      srv.on('upgrade', (req, socket, head) => {
+        void this.handleUpgrade(req, socket as net.Socket, head, false);
+      });
+      return srv;
+    };
+
+    const result = await bindDualStackServers(createHttpSrv, port, 'HTTP-Listener');
+    if (result.error) {
+      console.warn(`[FerroProxy] HTTP-Proxy: ${result.error}`);
+      this.httpStatus = { port, listening: false, error: result.error };
+      this.httpServers = [];
+      return;
+    }
+
+    this.httpServers = result.servers;
+    this.activeHttpPort = port;
+    this.httpStatus = { port, listening: true, error: null };
+    const stackLabel = result.mode === 'ipv4-only' ? 'IPv4' : 'IPv4 + IPv6 Dual-Stack';
+    console.log(`[FerroProxy] Live HTTP-Proxy aktiv auf Port :${port} (${stackLabel})`);
   }
 
   private async reconcileHttpsListener(port: number): Promise<void> {
-    if (this.httpsServer && this.httpsStatus.listening && this.activeHttpsPort === port) {
+    if (this.httpsServers.length > 0 && this.httpsStatus.listening && this.activeHttpsPort === port) {
       return;
     }
-    await this.closeHttpServer(this.httpsServer);
-    this.httpsServer = null;
+    await this.closeHttpServers(this.httpsServers);
+    this.httpsServers = [];
     this.activeHttpsPort = null;
 
     const fallback = this.ensureFallbackCertificate();
@@ -722,60 +815,55 @@ export class LiveProxyEngine {
     }
 
     // Native HTTP/2 (ALPN h2) + HTTP/1.1 fallback + WebSocket upgrade support on the same TLS port
-    const tlsServerOptions: http2.SecureServerOptions & { maxHeaderSize?: number } = {
-      cert: fallback.cert,
-      key: fallback.key,
-      minVersion: 'TLSv1.2',
-      allowHTTP1: true,
-      maxHeaderSize: PROXY_MAX_HEADER_SIZE,
-      settings: {
-        maxHeaderListSize: PROXY_MAX_HEADER_SIZE,
-      },
-      SNICallback: (servername, cb) => {
-        const ctx = this.resolveSniContext(servername);
-        if (ctx) cb(null, ctx);
-        else cb(null, undefined);
-      },
-    };
-    const srv = http2.createSecureServer(
-      tlsServerOptions,
-      (req, res) => {
-        void this.handleHttpRequest(req, res, true).catch((err: unknown) => {
-          console.error('[FerroProxy] HTTPS-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
-          if (!res.headersSent) {
-            res.statusCode = 500;
-            res.end('500 Internal Proxy Error');
-          }
-        });
-      }
-    );
-    srv.on('upgrade', (req, socket, head) => {
-      void this.handleUpgrade(req as http.IncomingMessage, socket as net.Socket, head, true);
-    });
-
-    await new Promise<void>((resolve) => {
-      const onError = (err: NodeJS.ErrnoException) => {
-        const msg = formatBindError(port, err);
-        console.warn(`[FerroProxy] HTTPS-Proxy: ${msg}`);
-        this.httpsStatus = { port, listening: false, error: msg };
-        this.httpsServer = null;
-        resolve();
+    const createHttpsSrv = () => {
+      const tlsServerOptions: http2.SecureServerOptions & { maxHeaderSize?: number } = {
+        cert: fallback.cert,
+        key: fallback.key,
+        minVersion: 'TLSv1.2',
+        allowHTTP1: true,
+        maxHeaderSize: PROXY_MAX_HEADER_SIZE,
+        settings: {
+          maxHeaderListSize: PROXY_MAX_HEADER_SIZE,
+        },
+        SNICallback: (servername, cb) => {
+          const ctx = this.resolveSniContext(servername);
+          if (ctx) cb(null, ctx);
+          else cb(null, undefined);
+        },
       };
-      srv.once('error', onError);
-      srv.listen(port, '0.0.0.0', () => {
-        srv.removeListener('error', onError);
-        srv.on('error', (err) => {
-          console.warn('[FerroProxy] HTTPS-Listener Fehler:', err.message);
-        });
-        this.httpsServer = srv;
-        this.activeHttpsPort = port;
-        this.httpsStatus = { port, listening: true, error: null };
-        console.log(
-          `[FerroProxy] Live HTTPS-Proxy (TLS/SNI + HTTP/2) aktiv auf Port :${port} (${this.sniContexts.size} SNI-Domains)`
-        );
-        resolve();
+      const srv = http2.createSecureServer(
+        tlsServerOptions,
+        (req, res) => {
+          void this.handleHttpRequest(req, res, true).catch((err: unknown) => {
+            console.error('[FerroProxy] HTTPS-Proxy Fehler:', err instanceof Error ? err.stack || err.message : err);
+            if (!res.headersSent) {
+              res.statusCode = 500;
+              res.end('500 Internal Proxy Error');
+            }
+          });
+        }
+      );
+      srv.on('upgrade', (req, socket, head) => {
+        void this.handleUpgrade(req as http.IncomingMessage, socket as net.Socket, head, true);
       });
-    });
+      return srv;
+    };
+
+    const result = await bindDualStackServers(createHttpsSrv, port, 'HTTPS-Listener');
+    if (result.error) {
+      console.warn(`[FerroProxy] HTTPS-Proxy: ${result.error}`);
+      this.httpsStatus = { port, listening: false, error: result.error };
+      this.httpsServers = [];
+      return;
+    }
+
+    this.httpsServers = result.servers;
+    this.activeHttpsPort = port;
+    this.httpsStatus = { port, listening: true, error: null };
+    const stackLabel = result.mode === 'ipv4-only' ? 'IPv4' : 'IPv4 + IPv6 Dual-Stack';
+    console.log(
+      `[FerroProxy] Live HTTPS-Proxy (TLS/SNI + HTTP/2) aktiv auf Port :${port} (${stackLabel}, ${this.sniContexts.size} SNI-Domains)`
+    );
   }
 
   private async reconcileStreams(streams: StreamRule[]): Promise<void> {
@@ -823,79 +911,82 @@ export class LiveProxyEngine {
     }
   }
 
-  private startTcpStream(id: string, rule: StreamRule, key: string): Promise<ManagedStream> {
+  private async startTcpStream(id: string, rule: StreamRule, key: string): Promise<ManagedStream> {
+    const cleanUpstreamHost = stripIpv6Brackets(rule.forwardingHost);
     const target = `${rule.forwardingHost}:${rule.forwardingPort}`;
-    const server = net.createServer((clientSock) => {
-      const upstreamSock = net.connect({
-        host: rule.forwardingHost,
-        port: rule.forwardingPort,
+    const createTcpSrv = () =>
+      net.createServer((clientSock) => {
+        const upstreamSock = net.connect({
+          host: cleanUpstreamHost,
+          port: rule.forwardingPort,
+        });
+        clientSock.setTimeout(120_000, () => clientSock.destroy());
+        upstreamSock.setTimeout(120_000, () => upstreamSock.destroy());
+
+        clientSock.pipe(upstreamSock);
+        upstreamSock.pipe(clientSock);
+
+        const teardown = () => {
+          if (!clientSock.destroyed) clientSock.destroy();
+          if (!upstreamSock.destroyed) upstreamSock.destroy();
+        };
+        clientSock.on('error', teardown);
+        upstreamSock.on('error', teardown);
+        clientSock.on('close', teardown);
+        upstreamSock.on('close', teardown);
       });
-      clientSock.setTimeout(120_000, () => clientSock.destroy());
-      upstreamSock.setTimeout(120_000, () => upstreamSock.destroy());
 
-      clientSock.pipe(upstreamSock);
-      upstreamSock.pipe(clientSock);
-
-      const teardown = () => {
-        if (!clientSock.destroyed) clientSock.destroy();
-        if (!upstreamSock.destroyed) upstreamSock.destroy();
+    const result = await bindDualStackServers(
+      createTcpSrv,
+      rule.incomingPort,
+      `TCP-Stream :${rule.incomingPort}`
+    );
+    if (result.error) {
+      console.warn(`[FerroProxy] TCP-Stream :${rule.incomingPort}: ${result.error}`);
+      return {
+        key,
+        status: {
+          id,
+          incomingPort: rule.incomingPort,
+          protocol: 'tcp',
+          target,
+          listening: false,
+          error: result.error,
+        },
+        close: async () => {},
       };
-      clientSock.on('error', teardown);
-      upstreamSock.on('error', teardown);
-      clientSock.on('close', teardown);
-      upstreamSock.on('close', teardown);
-    });
+    }
 
-    return new Promise((resolve) => {
-      const onError = (err: NodeJS.ErrnoException) => {
-        const msg = formatBindError(rule.incomingPort, err);
-        console.warn(`[FerroProxy] TCP-Stream :${rule.incomingPort}: ${msg}`);
-        resolve({
-          key,
-          status: {
-            id,
-            incomingPort: rule.incomingPort,
-            protocol: 'tcp',
-            target,
-            listening: false,
-            error: msg,
-          },
-          close: async () => {},
-        });
-      };
-      server.once('error', onError);
-      server.listen(rule.incomingPort, '0.0.0.0', () => {
-        server.removeListener('error', onError);
-        server.on('error', (err) => {
-          console.warn(`[FerroProxy] TCP-Stream :${rule.incomingPort} Fehler:`, err.message);
-        });
-        console.log(`[FerroProxy] TCP-Stream aktiv: :${rule.incomingPort} -> ${target}`);
-        resolve({
-          key,
-          status: {
-            id,
-            incomingPort: rule.incomingPort,
-            protocol: 'tcp',
-            target,
-            listening: true,
-            error: null,
-          },
-          close: () =>
-            new Promise<void>((res) => {
-              try {
-                server.close(() => res());
-              } catch {
-                res();
-              }
-            }),
-        });
-      });
-    });
+    const stackLabel = result.mode === 'ipv4-only' ? 'IPv4' : 'IPv4 + IPv6';
+    console.log(`[FerroProxy] TCP-Stream aktiv: :${rule.incomingPort} (${stackLabel}) -> ${target}`);
+    return {
+      key,
+      status: {
+        id,
+        incomingPort: rule.incomingPort,
+        protocol: 'tcp',
+        target,
+        listening: true,
+        error: null,
+      },
+      close: async () => {
+        for (const srv of result.servers) {
+          await new Promise<void>((res) => {
+            try {
+              srv.close(() => res());
+            } catch {
+              res();
+            }
+          });
+        }
+      },
+    };
   }
 
-  private startUdpStream(id: string, rule: StreamRule, key: string): Promise<ManagedStream> {
+  private async startUdpStream(id: string, rule: StreamRule, key: string): Promise<ManagedStream> {
+    const cleanUpstreamHost = stripIpv6Brackets(rule.forwardingHost);
+    const upstreamUdpType: dgram.SocketType = net.isIPv6(cleanUpstreamHost) ? 'udp6' : 'udp4';
     const target = `${rule.forwardingHost}:${rule.forwardingPort}`;
-    const socket = dgram.createSocket('udp4');
     const sessions = new Map<string, { sock: dgram.Socket; timer: NodeJS.Timeout }>();
 
     const cleanupSession = (clientKey: string) => {
@@ -910,79 +1001,133 @@ export class LiveProxyEngine {
       }
     };
 
-    socket.on('message', (msg, rinfo) => {
-      const clientKey = `${rinfo.address}:${rinfo.port}`;
-      let entry = sessions.get(clientKey);
-      if (!entry) {
-        if (sessions.size >= 512) {
-          const oldest = sessions.keys().next().value;
-          if (oldest) cleanupSession(oldest);
+    const attachUdpHandlers = (socket: dgram.Socket, tag: string) => {
+      socket.on('message', (msg, rinfo) => {
+        const clientKey = `${tag}|${rinfo.address}:${rinfo.port}`;
+        let entry = sessions.get(clientKey);
+        if (!entry) {
+          if (sessions.size >= 512) {
+            const oldest = sessions.keys().next().value;
+            if (oldest) cleanupSession(oldest);
+          }
+          const upstreamSock = dgram.createSocket(upstreamUdpType);
+          upstreamSock.on('message', (reply) => {
+            socket.send(reply, rinfo.port, rinfo.address);
+          });
+          upstreamSock.on('error', () => cleanupSession(clientKey));
+          const timer = setTimeout(() => cleanupSession(clientKey), 60_000);
+          entry = { sock: upstreamSock, timer };
+          sessions.set(clientKey, entry);
+        } else {
+          entry.timer.refresh();
         }
-        const upstreamSock = dgram.createSocket('udp4');
-        upstreamSock.on('message', (reply) => {
-          socket.send(reply, rinfo.port, rinfo.address);
-        });
-        upstreamSock.on('error', () => cleanupSession(clientKey));
-        const timer = setTimeout(() => cleanupSession(clientKey), 60_000);
-        entry = { sock: upstreamSock, timer };
-        sessions.set(clientKey, entry);
-      } else {
-        entry.timer.refresh();
-      }
-      entry.sock.send(msg, rule.forwardingPort, rule.forwardingHost);
-    });
+        entry.sock.send(msg, rule.forwardingPort, cleanUpstreamHost);
+      });
+    };
 
-    return new Promise((resolve) => {
-      const onError = (err: NodeJS.ErrnoException) => {
-        const msg = formatBindError(rule.incomingPort, err);
-        console.warn(`[FerroProxy] UDP-Stream :${rule.incomingPort}: ${msg}`);
-        try {
-          socket.close();
-        } catch {
-          // Ignore
-        }
-        resolve({
-          key,
-          status: {
-            id,
-            incomingPort: rule.incomingPort,
-            protocol: 'udp',
-            target,
-            listening: false,
-            error: msg,
-          },
-          close: async () => {},
-        });
-      };
-      socket.once('error', onError);
-      socket.bind(rule.incomingPort, '0.0.0.0', () => {
-        socket.removeListener('error', onError);
-        socket.on('error', (err) => {
-          console.warn(`[FerroProxy] UDP-Stream :${rule.incomingPort} Fehler:`, err.message);
-        });
-        console.log(`[FerroProxy] UDP-Stream aktiv: :${rule.incomingPort} -> ${target}`);
-        resolve({
-          key,
-          status: {
-            id,
-            incomingPort: rule.incomingPort,
-            protocol: 'udp',
-            target,
-            listening: true,
-            error: null,
-          },
-          close: () =>
-            new Promise<void>((res) => {
-              for (const k of [...sessions.keys()]) cleanupSession(k);
-              try {
-                socket.close(() => res());
-              } catch {
-                res();
-              }
-            }),
+    const bindUdpOnce = (
+      opts: dgram.SocketOptions,
+      address: string
+    ): Promise<{ socket: dgram.Socket | null; error: NodeJS.ErrnoException | null }> =>
+      new Promise((resolve) => {
+        const sock = dgram.createSocket(opts);
+        const onError = (err: NodeJS.ErrnoException) => {
+          try {
+            sock.close();
+          } catch {
+            // Ignore
+          }
+          resolve({ socket: null, error: err });
+        };
+        sock.once('error', onError);
+        sock.bind(rule.incomingPort, address, () => {
+          sock.removeListener('error', onError);
+          sock.on('error', (err) => {
+            console.warn(`[FerroProxy] UDP-Stream :${rule.incomingPort} Fehler:`, err.message);
+          });
+          resolve({ socket: sock, error: null });
         });
       });
-    });
+
+    const boundSockets: dgram.Socket[] = [];
+    let stackLabel = 'IPv4 + IPv6';
+    let bindError: string | null = null;
+
+    if (!isSystemBindV6Only()) {
+      const dual = await bindUdpOnce({ type: 'udp6', ipv6Only: false }, '::');
+      if (dual.socket) {
+        attachUdpHandlers(dual.socket, 'dual');
+        boundSockets.push(dual.socket);
+      } else if (isIpv6UnsupportedError(dual.error)) {
+        const v4 = await bindUdpOnce({ type: 'udp4' }, '0.0.0.0');
+        if (v4.socket) {
+          attachUdpHandlers(v4.socket, 'v4');
+          boundSockets.push(v4.socket);
+          stackLabel = 'IPv4';
+        } else if (v4.error) {
+          bindError = formatBindError(rule.incomingPort, v4.error);
+        }
+      } else if (dual.error) {
+        bindError = formatBindError(rule.incomingPort, dual.error);
+      }
+    } else {
+      const v4 = await bindUdpOnce({ type: 'udp4' }, '0.0.0.0');
+      if (!v4.socket) {
+        bindError = v4.error ? formatBindError(rule.incomingPort, v4.error) : 'UDP-Bind fehlgeschlagen';
+      } else {
+        attachUdpHandlers(v4.socket, 'v4');
+        boundSockets.push(v4.socket);
+        const v6 = await bindUdpOnce({ type: 'udp6', ipv6Only: true }, '::');
+        if (v6.socket) {
+          attachUdpHandlers(v6.socket, 'v6');
+          boundSockets.push(v6.socket);
+        } else {
+          stackLabel = 'IPv4';
+        }
+      }
+    }
+
+    if (bindError || boundSockets.length === 0) {
+      const msg = bindError || `UDP-Port ${rule.incomingPort} konnte nicht gebunden werden.`;
+      console.warn(`[FerroProxy] UDP-Stream :${rule.incomingPort}: ${msg}`);
+      return {
+        key,
+        status: {
+          id,
+          incomingPort: rule.incomingPort,
+          protocol: 'udp',
+          target,
+          listening: false,
+          error: msg,
+        },
+        close: async () => {},
+      };
+    }
+
+    console.log(`[FerroProxy] UDP-Stream aktiv: :${rule.incomingPort} (${stackLabel}) -> ${target}`);
+    return {
+      key,
+      status: {
+        id,
+        incomingPort: rule.incomingPort,
+        protocol: 'udp',
+        target,
+        listening: true,
+        error: null,
+      },
+      close: async () => {
+        for (const k of [...sessions.keys()]) cleanupSession(k);
+        for (const sock of boundSockets) {
+          await new Promise<void>((res) => {
+            try {
+              sock.close(() => res());
+            } catch {
+              res();
+            }
+          });
+        }
+      },
+    };
   }
 
   private getCachedAsset(key: string): CachedAssetEntry | null {
@@ -1192,7 +1337,7 @@ export class LiveProxyEngine {
     const redirHost = proxyHost ? null : findRedirectionHost(this.state.redirectionHosts, host);
 
     // 3. Force SSL (HTTP -> HTTPS 301)
-    if (!isTls && (proxyHost?.forceSsl || redirHost?.forceSsl) && /^[a-z0-9._\-\[\]]+$/i.test(host)) {
+    if (!isTls && (proxyHost?.forceSsl || redirHost?.forceSsl) && /^[a-z0-9._\-:\[\]]+$/i.test(host)) {
       const httpsPort = this.state.httpsPort || 443;
       const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
       const safePath = rawUrl.startsWith('/') ? rawUrl.replace(/[\r\n\0]/g, '') : '/';
@@ -1546,7 +1691,7 @@ export class LiveProxyEngine {
     }
 
     const requestOptions: https.RequestOptions = {
-      hostname: targetHost,
+      hostname: stripIpv6Brackets(targetHost),
       port: targetPort,
       path: upstreamPath,
       method,
@@ -1847,18 +1992,19 @@ export class LiveProxyEngine {
       upstreamSocket.pipe(clientSocket);
     };
 
+    const cleanWsTargetHost = stripIpv6Brackets(targetHost);
     const upstreamSocket: net.Socket =
       targetScheme === 'https'
         ? tls.connect(
             {
-              host: targetHost,
+              host: cleanWsTargetHost,
               port: targetPort,
-              servername: targetHost,
+              servername: net.isIP(cleanWsTargetHost) ? undefined : cleanWsTargetHost,
               rejectUnauthorized: false,
             },
             connectCb
           )
-        : net.connect({ host: targetHost, port: targetPort }, connectCb);
+        : net.connect({ host: cleanWsTargetHost, port: targetPort }, connectCb);
 
     const teardown = () => {
       if (!clientSocket.destroyed) clientSocket.destroy();
@@ -1893,10 +2039,10 @@ export class LiveProxyEngine {
   }
 
   public async stop(): Promise<void> {
-    await this.closeHttpServer(this.httpServer);
-    await this.closeHttpServer(this.httpsServer);
-    this.httpServer = null;
-    this.httpsServer = null;
+    await this.closeHttpServers(this.httpServers);
+    await this.closeHttpServers(this.httpsServers);
+    this.httpServers = [];
+    this.httpsServers = [];
     for (const managed of this.managedStreams.values()) {
       await managed.close();
     }
