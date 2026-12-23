@@ -312,23 +312,40 @@ export class GeoIpService {
       return null;
     }
 
+    const allowedDirs = [this.baseGeoIpDir, '/data/geoip'];
+    const isInsideAllowed = (candidatePath: string): string | null => {
+      try {
+        if (!fs.existsSync(candidatePath)) return null;
+        const realCandidate = fs.realpathSync(candidatePath);
+        const permitted = allowedDirs.some((dir) => {
+          let realDir = path.resolve(dir);
+          try {
+            realDir = fs.realpathSync(dir);
+          } catch {
+            // Directory may not exist yet
+          }
+          return realCandidate === realDir || realCandidate.startsWith(realDir + path.sep);
+        });
+        return permitted ? realCandidate : null;
+      } catch {
+        return null;
+      }
+    };
+
     // First try inside our managed baseGeoIpDir using basename
     const localCandidate = path.resolve(this.baseGeoIpDir, path.basename(trimmed));
-    if (
-      localCandidate.startsWith(this.baseGeoIpDir + path.sep) &&
-      fs.existsSync(localCandidate)
-    ) {
-      return localCandidate;
+    if (localCandidate.startsWith(this.baseGeoIpDir + path.sep)) {
+      const safeLocal = isInsideAllowed(localCandidate);
+      if (safeLocal) return safeLocal;
     }
 
     // Also allow explicit /data/geoip/*.mmdb if mounted there
     const resolved = path.resolve(trimmed);
-    const allowedDirs = [this.baseGeoIpDir, '/data/geoip'];
-    const permitted = allowedDirs.some(
+    const lexicalPermitted = allowedDirs.some(
       (dir) => resolved === dir || resolved.startsWith(dir + path.sep)
     );
-    if (permitted && fs.existsSync(resolved)) {
-      return resolved;
+    if (lexicalPermitted) {
+      return isInsideAllowed(resolved);
     }
     return null;
   }

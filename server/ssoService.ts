@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import type { AccessList, AccessSsoConfig } from '../src/types/proxy.ts';
 
@@ -77,19 +79,69 @@ const DEFAULT_STRIP_HEADERS = [
   'x-authentik-groups',
 ];
 
+function isBlockedMetadataOrLinkLocalIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!ip) return true;
+  if (ip.startsWith('::ffff:')) {
+    return isBlockedMetadataOrLinkLocalIp(ip.slice(7));
+  }
+  if (ip === '0.0.0.0' || ip.startsWith('0.')) return true;
+  if (ip === '::' || ip === '0:0:0:0:0:0:0:0') return true;
+  if (ip.startsWith('169.254.')) return true;
+  if (ip === 'fd00:ec2::254') return true;
+  // IPv6 link-local fe80::/10 (fe80..febf)
+  if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+  return false;
+}
+
 function isSafeEndpointUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    const host = parsed.hostname.toLowerCase();
-    // Block cloud metadata addresses while allowing Docker/LAN SSO containers (authelia, authentik, keycloak)
-    if (host === '169.254.169.254' || host === 'metadata.google.internal' || host.startsWith('169.254.')) {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    // Block cloud metadata & link-local addresses while allowing Docker/LAN SSO containers (authelia, authentik, keycloak, pocket-id)
+    if (
+      !host ||
+      host === 'metadata' ||
+      host === 'metadata.internal' ||
+      host === 'metadata.google.internal' ||
+      isBlockedMetadataOrLinkLocalIp(host)
+    ) {
       return false;
     }
     return true;
   } catch {
     return false;
+  }
+}
+
+async function assertSafeResolvedEndpoint(rawUrl: string): Promise<void> {
+  if (!isSafeEndpointUrl(rawUrl)) {
+    throw new Error('Endpunkt-URL ist nicht zulässig (Link-Local / Metadaten-Adresse blockiert).');
+  }
+  const parsed = new URL(rawUrl.trim());
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host) !== 0) {
+    if (isBlockedMetadataOrLinkLocalIp(host)) {
+      throw new Error('Endpunkt-IP ist nicht zulässig (Link-Local / Metadaten-Adresse blockiert).');
+    }
+    return;
+  }
+  try {
+    const resolved = await dns.lookup(host, { all: true, verbatim: true });
+    for (const entry of resolved) {
+      if (isBlockedMetadataOrLinkLocalIp(entry.address)) {
+        throw new Error('Endpunkt-Hostname löst auf eine gesperrte Link-Local- oder Metadaten-IP auf.');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('gesperrte')) {
+      throw err;
+    }
+    // Let fetch report DNS/network errors cleanly if host cannot be resolved
   }
 }
 
@@ -357,6 +409,7 @@ export class SsoService {
     if (params.authorizationHeader) reqHeaders.Authorization = params.authorizationHeader;
 
     try {
+      await assertSafeResolvedEndpoint(sso.verifyUrl);
       const authRes = await fetch(sso.verifyUrl, {
         method: 'GET',
         headers: reqHeaders,
@@ -418,11 +471,11 @@ export class SsoService {
       // Redirect browser clients to sign-in portal on 401/302
       const acceptsHtml = (params.acceptHeader || '').includes('text/html');
       const upstreamLocation = authRes.headers.get('location');
-      if (authRes.status >= 300 && authRes.status < 400 && upstreamLocation) {
+      if (authRes.status >= 300 && authRes.status < 400 && upstreamLocation && !/[\r\n\0]/.test(upstreamLocation)) {
         try {
           const parsedLoc = new URL(upstreamLocation);
           if (parsedLoc.protocol === 'http:' || parsedLoc.protocol === 'https:') {
-            return { action: 'redirect', location: upstreamLocation };
+            return { action: 'redirect', location: parsedLoc.toString() };
           }
         } catch {
           // ignore malformed location
@@ -470,8 +523,10 @@ export class SsoService {
       return cached;
     }
     const url = `${cleanIssuer}/.well-known/openid-configuration`;
+    await assertSafeResolvedEndpoint(url);
     const res = await fetch(url, {
       headers: { Accept: 'application/json', 'User-Agent': 'FerroProxy-OIDC/1.0' },
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) {
@@ -481,7 +536,12 @@ export class SsoService {
     if (!json.authorization_endpoint || !json.token_endpoint || !json.jwks_uri) {
       throw new Error('OIDC Discovery-Dokument unvollständig.');
     }
-    if (!isSafeEndpointUrl(json.token_endpoint) || !isSafeEndpointUrl(json.jwks_uri)) {
+    if (
+      !isSafeEndpointUrl(json.authorization_endpoint) ||
+      !isSafeEndpointUrl(json.token_endpoint) ||
+      !isSafeEndpointUrl(json.jwks_uri) ||
+      (json.userinfo_endpoint && !isSafeEndpointUrl(json.userinfo_endpoint))
+    ) {
       throw new Error('OIDC Endpunkte sind nicht zulässig.');
     }
     const doc: OidcDiscoveryDoc = {
@@ -501,8 +561,10 @@ export class SsoService {
     if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 15 * 60 * 1000) {
       return cached.keys;
     }
+    await assertSafeResolvedEndpoint(jwksUri);
     const res = await fetch(jwksUri, {
       headers: { Accept: 'application/json', 'User-Agent': 'FerroProxy-OIDC/1.0' },
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) {
@@ -713,6 +775,7 @@ export class SsoService {
         form.set('client_secret', clientSecret);
       }
 
+      await assertSafeResolvedEndpoint(discovery.token_endpoint);
       const tokenRes = await fetch(discovery.token_endpoint, {
         method: 'POST',
         headers: {
@@ -721,6 +784,7 @@ export class SsoService {
           'User-Agent': 'FerroProxy-OIDC/1.0',
         },
         body: form.toString(),
+        redirect: 'error',
         signal: AbortSignal.timeout(8000),
       });
 
@@ -781,11 +845,13 @@ export class SsoService {
         (!claims.email || !claims.groups)
       ) {
         try {
+          await assertSafeResolvedEndpoint(discovery.userinfo_endpoint);
           const uiRes = await fetch(discovery.userinfo_endpoint, {
             headers: {
               Authorization: `Bearer ${tokenJson.access_token}`,
               Accept: 'application/json',
             },
+            redirect: 'error',
             signal: AbortSignal.timeout(4000),
           });
           if (uiRes.ok) {
@@ -893,6 +959,7 @@ export class SsoService {
       form.set('client_secret', params.clientSecret.trim());
     }
 
+    await assertSafeResolvedEndpoint(discovery.token_endpoint);
     const tokenRes = await fetch(discovery.token_endpoint, {
       method: 'POST',
       headers: {
@@ -901,6 +968,7 @@ export class SsoService {
         'User-Agent': 'FerroProxy-Admin-OIDC/1.0',
       },
       body: form.toString(),
+      redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
 
@@ -971,11 +1039,13 @@ export class SsoService {
       (!claims.email || !hasGroupsInIdToken)
     ) {
       try {
+        await assertSafeResolvedEndpoint(discovery.userinfo_endpoint);
         const uiRes = await fetch(discovery.userinfo_endpoint, {
           headers: {
             Authorization: `Bearer ${tokenJson.access_token}`,
             Accept: 'application/json',
           },
+          redirect: 'error',
           signal: AbortSignal.timeout(4000),
         });
         if (uiRes.ok) {

@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { CrowdSecConfig, CrowdSecDecision } from '../src/types/proxy.ts';
 
 export interface CrowdSecRuntimeStatus {
@@ -121,19 +123,67 @@ function parseGoDurationMs(raw: string | undefined): number {
   return totalMs > 0 ? totalMs : 4 * 3600_000;
 }
 
+function isBlockedMetadataOrLinkLocalIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!ip) return true;
+  if (ip.startsWith('::ffff:')) {
+    return isBlockedMetadataOrLinkLocalIp(ip.slice(7));
+  }
+  if (ip === '0.0.0.0' || ip.startsWith('0.')) return true;
+  if (ip === '::' || ip === '0:0:0:0:0:0:0:0') return true;
+  if (ip.startsWith('169.254.')) return true;
+  if (ip === 'fd00:ec2::254') return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+  return false;
+}
+
 function isSafeCrowdSecUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim());
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    const host = parsed.hostname.toLowerCase();
-    // Block cloud metadata link-local addresses while allowing private Docker/LAN CrowdSec hosts
-    if (host === '169.254.169.254' || host === 'metadata.google.internal' || host.startsWith('169.254.')) {
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    // Block cloud metadata & link-local addresses while allowing private Docker/LAN CrowdSec hosts
+    if (
+      !host ||
+      host === 'metadata' ||
+      host === 'metadata.internal' ||
+      host === 'metadata.google.internal' ||
+      isBlockedMetadataOrLinkLocalIp(host)
+    ) {
       return false;
     }
     return true;
   } catch {
     return false;
+  }
+}
+
+async function assertSafeResolvedCrowdSecUrl(rawUrl: string): Promise<void> {
+  if (!isSafeCrowdSecUrl(rawUrl)) {
+    throw new Error('Ungültige oder nicht zulässige CrowdSec-URL.');
+  }
+  const parsed = new URL(rawUrl.trim());
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host) !== 0) {
+    if (isBlockedMetadataOrLinkLocalIp(host)) {
+      throw new Error('CrowdSec-IP ist gesperrt (Link-Local / Metadaten-Adresse).');
+    }
+    return;
+  }
+  try {
+    const resolved = await dns.lookup(host, { all: true, verbatim: true });
+    for (const entry of resolved) {
+      if (isBlockedMetadataOrLinkLocalIp(entry.address)) {
+        throw new Error('CrowdSec-Hostname löst auf eine gesperrte Link-Local- oder Metadaten-IP auf.');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('gesperrte')) {
+      throw err;
+    }
   }
 }
 
@@ -265,6 +315,7 @@ export class CrowdSecService {
       const startup = forceStartup || !this.initializedStream;
       const baseUrl = this.config.lapiUrl.replace(/\/+$/, '');
       const url = `${baseUrl}/v1/decisions/stream?startup=${startup ? 'true' : 'false'}`;
+      await assertSafeResolvedCrowdSecUrl(url);
 
       const res = await fetch(url, {
         method: 'GET',
@@ -364,6 +415,7 @@ export class CrowdSecService {
     try {
       const baseUrl = this.config.lapiUrl.replace(/\/+$/, '');
       const url = `${baseUrl}/v1/decisions?ip=${encodeURIComponent(clientIp)}`;
+      await assertSafeResolvedCrowdSecUrl(url);
       const res = await fetch(url, {
         method: 'GET',
         headers: {
@@ -432,6 +484,7 @@ export class CrowdSecService {
 
     try {
       const baseUrl = this.config.appsecUrl.replace(/\/+$/, '');
+      await assertSafeResolvedCrowdSecUrl(`${baseUrl}/`);
       const res = await fetch(`${baseUrl}/`, {
         method: 'GET',
         headers: {

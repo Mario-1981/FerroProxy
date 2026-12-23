@@ -65,7 +65,7 @@ const EXPLOIT_PATTERNS = [
   /\/proc\/self/i,
   /<script[\s>]/i,
   /union\s+(?:all\s+)?select/i,
-  /\/\.(?:env|git)(?:\/|$)/i,
+  /\/\.(?:env(?:\.[^/?#]*)?|git|svn|hg|htaccess|htpasswd|ds_store)(?:\/|$|\?)/i,
   /\0/,
 ];
 
@@ -518,13 +518,24 @@ function safeReadPemIfAllowed(filePath: string, allowedDirs: string[]): string |
   const trimmed = filePath.trim();
   if (!trimmed || trimmed.includes('\0') || trimmed.includes('..')) return null;
   const resolved = path.resolve(trimmed);
-  const permitted = allowedDirs.some(
+  const lexicalPermitted = allowedDirs.some(
     (dir) => resolved === dir || resolved.startsWith(dir + path.sep)
   );
-  if (!permitted) return null;
+  if (!lexicalPermitted) return null;
   try {
     if (!fs.existsSync(resolved)) return null;
-    return fs.readFileSync(resolved, 'utf8');
+    const realFile = fs.realpathSync(resolved);
+    const realPermitted = allowedDirs.some((dir) => {
+      let realDir = path.resolve(dir);
+      try {
+        realDir = fs.realpathSync(dir);
+      } catch {
+        // Directory may not exist
+      }
+      return realFile === realDir || realFile.startsWith(realDir + path.sep);
+    });
+    if (!realPermitted) return null;
+    return fs.readFileSync(realFile, 'utf8');
   } catch {
     return null;
   }
@@ -1340,7 +1351,9 @@ export class LiveProxyEngine {
     if (!isTls && (proxyHost?.forceSsl || redirHost?.forceSsl) && /^[a-z0-9._\-:\[\]]+$/i.test(host)) {
       const httpsPort = this.state.httpsPort || 443;
       const portSuffix = httpsPort === 443 ? '' : `:${httpsPort}`;
-      const safePath = rawUrl.startsWith('/') ? rawUrl.replace(/[\r\n\0]/g, '') : '/';
+      const safePath = rawUrl.startsWith('/')
+        ? rawUrl.replace(/[\r\n\0]/g, '').replace(/^\/+/, '/')
+        : '/';
       res.statusCode = 301;
       res.setHeader('Location', `https://${host}${portSuffix}${safePath}`);
       res.end();
@@ -1544,15 +1557,27 @@ export class LiveProxyEngine {
       }
     }
 
-    // 9. Block Common Exploits
+    // 9. Block Common Exploits (inkl. Next.js Middleware-Bypass-Header & doppelt URL-kodierte Pfade)
     if (proxyHost.blockExploits) {
-      let decoded = rawUrl;
-      try {
-        decoded = decodeURIComponent(rawUrl);
-      } catch {
-        // Keep rawUrl
+      if (req.headers['x-middleware-subrequest'] !== undefined) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('403 Forbidden');
+        return;
       }
-      if (EXPLOIT_PATTERNS.some((re) => re.test(decoded) || re.test(rawUrl))) {
+      let decodedOnce = rawUrl;
+      let decodedTwice = rawUrl;
+      try {
+        decodedOnce = decodeURIComponent(rawUrl);
+        decodedTwice = decodeURIComponent(decodedOnce);
+      } catch {
+        // Keep last successfully decoded value
+      }
+      if (
+        EXPLOIT_PATTERNS.some(
+          (re) => re.test(rawUrl) || re.test(decodedOnce) || re.test(decodedTwice)
+        )
+      ) {
         res.statusCode = 403;
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.end('403 Forbidden');
@@ -1970,6 +1995,7 @@ export class LiveProxyEngine {
           lower === 'x-forwarded-for' ||
           lower === 'x-forwarded-proto' ||
           lower === 'x-real-ip' ||
+          (proxyHost.blockExploits && lower === 'x-middleware-subrequest') ||
           wsStripHeaders.has(lower)
         ) {
           continue;

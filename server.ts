@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -47,6 +48,25 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const RAW_JWT_SECRET = (process.env.FERROPROXY_JWT_SECRET || '').trim();
+if (RAW_JWT_SECRET) {
+  const WEAK_SECRETS = new Set([
+    'changeme',
+    'secret',
+    'password',
+    '123456',
+    '12345678',
+    'test',
+    'admin',
+    'ferroproxy',
+    'default',
+  ]);
+  if (RAW_JWT_SECRET.length < 32 || WEAK_SECRETS.has(RAW_JWT_SECRET.toLowerCase())) {
+    console.warn(
+      '[FerroProxy][WARNUNG] FERROPROXY_JWT_SECRET ist schwach oder zu kurz (< 32 Zeichen). Bitte mindestens 32 zufällige Bytes (z. B. `openssl rand -hex 32`) setzen.'
+    );
+  }
+}
 const JWT_SECRET = process.env.FERROPROXY_JWT_SECRET
   ? Buffer.from(process.env.FERROPROXY_JWT_SECRET, 'utf8')
   : crypto.randomBytes(32);
@@ -483,6 +503,20 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   }
 }
 
+function isBlockedMetadataOrLinkLocalIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!ip) return true;
+  if (ip.startsWith('::ffff:')) {
+    return isBlockedMetadataOrLinkLocalIp(ip.slice(7));
+  }
+  if (ip === '0.0.0.0' || ip.startsWith('0.')) return true;
+  if (ip === '::' || ip === '0:0:0:0:0:0:0:0') return true;
+  if (ip.startsWith('169.254.')) return true;
+  if (ip === 'fd00:ec2::254') return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+  return false;
+}
+
 function isSafeSyncBaseUrl(raw: string): { ok: true; normalized: string } | { ok: false; error: string } {
   const trimmed = String(raw || '').trim();
   if (!trimmed || trimmed.length > 512 || /[\r\n\0\s]/.test(trimmed)) {
@@ -506,19 +540,38 @@ function isSafeSyncBaseUrl(raw: string): { ok: true; normalized: string } | { ok
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     !host ||
-    host === '0.0.0.0' ||
-    host === '::' ||
     host === 'metadata' ||
     host === 'metadata.internal' ||
     host === 'metadata.google.internal' ||
-    host === 'fd00:ec2::254' ||
-    host.startsWith('169.254.') ||
-    host.startsWith('fe80:')
+    isBlockedMetadataOrLinkLocalIp(host)
   ) {
     return { ok: false, error: 'Diese Zieladresse (Link-Local / Metadaten-Dienst) ist aus Sicherheitsgründen gesperrt.' };
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   return { ok: true, normalized: `${parsed.origin}${cleanPath}` };
+}
+
+async function assertSafeResolvedSyncHost(normalizedUrl: string): Promise<void> {
+  const parsed = new URL(normalizedUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host) !== 0) {
+    if (isBlockedMetadataOrLinkLocalIp(host)) {
+      throw new Error('Ziel-IP ist gesperrt (Link-Local / Metadaten-Dienst).');
+    }
+    return;
+  }
+  try {
+    const resolved = await dns.lookup(host, { all: true, verbatim: true });
+    for (const entry of resolved) {
+      if (isBlockedMetadataOrLinkLocalIp(entry.address)) {
+        throw new Error('Ziel-Hostname löst auf eine gesperrte Link-Local- oder Metadaten-IP auf.');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('gesperrte')) {
+      throw err;
+    }
+  }
 }
 
 // Minimaler ASN.1/DER X.509-v3 Generator (ECDSA P-256) für syntaktisch echte, durch OpenSSL/Postfix prüfbare PEMs
@@ -576,13 +629,24 @@ function readPermittedPemFile(filePath: string): string | null {
   if (persistence.dataDir) {
     allowedDirs.push(path.resolve(persistence.dataDir, 'certs'));
   }
-  const permitted = allowedDirs.some(
+  const lexicalPermitted = allowedDirs.some(
     (dir) => resolved === dir || resolved.startsWith(dir + path.sep)
   );
-  if (!permitted) return null;
+  if (!lexicalPermitted) return null;
   try {
     if (!fs.existsSync(resolved)) return null;
-    return fs.readFileSync(resolved, 'utf8');
+    const realFile = fs.realpathSync(resolved);
+    const realPermitted = allowedDirs.some((dir) => {
+      let realDir = path.resolve(dir);
+      try {
+        realDir = fs.realpathSync(dir);
+      } catch {
+        // Directory may not exist
+      }
+      return realFile === realDir || realFile.startsWith(realDir + path.sep);
+    });
+    if (!realPermitted) return null;
+    return fs.readFileSync(realFile, 'utf8');
   } catch {
     return null;
   }
@@ -741,6 +805,9 @@ function hashPasswordScrypt(password: string): PasswordRecord {
   return { salt, hashHex };
 }
 
+// Konstanter Dummy-Hash für Timing-sichere Login-Prüfung (verhindert User-Enumeration über Antwortzeit)
+const DUMMY_PASSWORD_RECORD: PasswordRecord = hashPasswordScrypt(crypto.randomBytes(24).toString('hex'));
+
 function verifyPasswordScrypt(password: string, record: PasswordRecord): boolean {
   const derived = crypto.scryptSync(password, record.salt, 64);
   const expected = Buffer.from(record.hashHex, 'hex');
@@ -870,6 +937,34 @@ function extractAdminSessionCookie(req: Request): string {
   return extractCookieByName(req, ADMIN_SESSION_COOKIE);
 }
 
+function isValidHttpHostHeader(candidate: string): boolean {
+  if (!candidate || candidate.length > 255) return false;
+  if (/[\s@/?#\\'"\r\n\0]/.test(candidate)) return false;
+  const match = candidate.match(/^(\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?$/i);
+  if (!match) return false;
+  if (match[2]) {
+    const portNum = Number(match[2]);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  return true;
+}
+
+function resolveSafeRequestHost(req: Request): string {
+  const peerIp = stripIpv4Mapped(req.socket.remoteAddress || '');
+  const forwardedHost =
+    isTrustedProxyHop(peerIp) && typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+  if (forwardedHost && isValidHttpHostHeader(forwardedHost)) {
+    return forwardedHost.toLowerCase();
+  }
+  const directHost = typeof req.headers.host === 'string' ? req.headers.host.split(',')[0].trim() : '';
+  if (directHost && isValidHttpHostHeader(directHost)) {
+    return directHost.toLowerCase();
+  }
+  return `localhost:${PORT}`;
+}
+
 function resolveAdminSsoRedirectUri(req: Request, sso: AdminSsoConfig): string {
   const explicitBase = (sso.publicBaseUrl || '').trim().replace(/\/+$/, '');
   if (explicitBase) {
@@ -880,9 +975,7 @@ function resolveAdminSsoRedirectUri(req: Request, sso: AdminSsoConfig): string {
     return `${appUrl}/api/v1/auth/sso/callback`;
   }
   const proto = isHttpsRequest(req) ? 'https' : 'http';
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
-    .split(',')[0]
-    .trim();
+  const host = resolveSafeRequestHost(req);
   return `${proto}://${host}/api/v1/auth/sso/callback`;
 }
 
@@ -914,7 +1007,7 @@ function isSsoIdentityAuthorizedForAdmin(
   return false;
 }
 
-function renderAdminSsoCallbackHtml(success: boolean, errorMessage?: string): string {
+function renderAdminSsoCallbackHtml(success: boolean, nonce: string, errorMessage?: string): string {
   const payload = success
     ? { type: 'FERROPROXY_SSO_SUCCESS' }
     : { type: 'FERROPROXY_SSO_ERROR', error: errorMessage || 'SSO-Anmeldung fehlgeschlagen.' };
@@ -930,7 +1023,7 @@ function renderAdminSsoCallbackHtml(success: boolean, errorMessage?: string): st
 <html lang="de">
   <head><meta charset="utf-8" /><title>FerroProxy SSO</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;color:#0f172a;">
-    <script>
+    <script nonce="${nonce}">
       (function () {
         var msg = ${safeJson};
         if (window.opener) {
@@ -948,6 +1041,21 @@ function renderAdminSsoCallbackHtml(success: boolean, errorMessage?: string): st
 </html>`;
 }
 
+function sendAdminSsoCallbackHtml(
+  res: Response,
+  status: number,
+  success: boolean,
+  errorMessage?: string
+): void {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`
+  );
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.status(status).type('text/html; charset=utf-8').send(renderAdminSsoCallbackHtml(success, nonce, errorMessage));
+}
+
 function isValidCookieMutationOrigin(req: Request): boolean {
   if (String(req.headers['x-requested-with'] || '') === 'FerroProxy') {
     return true;
@@ -956,10 +1064,7 @@ function isValidCookieMutationOrigin(req: Request): boolean {
   if (!origin || typeof origin !== 'string') return false;
   try {
     const originHost = new URL(origin).host.toLowerCase();
-    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
+    const expectedHost = resolveSafeRequestHost(req);
     return Boolean(expectedHost && originHost === expectedHost);
   } catch {
     return false;
@@ -998,6 +1103,8 @@ function verifyToken(
       !parsed.jti ||
       !parsed.exp ||
       parsed.exp < nowSec ||
+      typeof parsed.iat !== 'number' ||
+      parsed.iat > nowSec + 300 ||
       !allowedPurposes.includes(parsed.purpose as 'session' | '2fa_setup_only')
     ) {
       return null;
@@ -1119,10 +1226,7 @@ function normalizeBackupCode(raw: string): string {
 // 2FA: Native FIDO2 / WebAuthn (USB-Sicherheitsschlüssel) ohne schwere Libs
 // =============================================================================
 function extractRpId(req: Request): string {
-  const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string'
-    ? req.headers['x-forwarded-host'].split(',')[0].trim()
-    : '';
-  const rawHost = (forwardedHost || req.headers.host || 'localhost').trim().toLowerCase();
+  const rawHost = resolveSafeRequestHost(req);
   if (rawHost.startsWith('[')) {
     const end = rawHost.indexOf(']');
     return end > 1 ? rawHost.slice(1, end) : 'localhost';
@@ -1851,6 +1955,7 @@ async function executeCertSyncSource(
   }
 
   try {
+    await assertSafeResolvedSyncHost(urlCheck.normalized);
     const response = await fetch(syncUrl.toString(), {
       method: 'GET',
       headers: {
@@ -1985,9 +2090,44 @@ function buildApp(): express.Express {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((req: Request, res: Response, next: NextFunction) => {
+    // Blockiere Zugriff auf sensible Dotfiles (.git, .env, .svn, .hg, .htaccess) und Source Maps (.map)
+    let decodedPath = req.path;
+    try {
+      decodedPath = decodeURIComponent(req.path);
+      decodedPath = decodeURIComponent(decodedPath);
+    } catch {
+      // Keep last decoded value
+    }
+    const lowerPath = decodedPath.toLowerCase();
+    const segments = lowerPath.split('/').filter(Boolean);
+    const isBlockedDotfile = segments.some(
+      (seg) =>
+        seg === '.git' ||
+        seg === '.svn' ||
+        seg === '.hg' ||
+        seg === '.htaccess' ||
+        seg === '.htpasswd' ||
+        seg === '.ds_store' ||
+        seg === '.env' ||
+        seg.startsWith('.env.')
+    );
+    if (isBlockedDotfile || lowerPath.endsWith('.map')) {
+      res.status(404).type('text/plain; charset=utf-8').send('404 Not Found');
+      return;
+    }
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      );
+    } else {
+      res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'self'");
+    }
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
     }
@@ -2046,7 +2186,21 @@ function buildApp(): express.Express {
     }
 
     if (matched.responseMode === 'redirect') {
-      res.redirect(matched.redirectCode || 302, matched.redirectUrl);
+      const targetRaw = String(matched.redirectUrl || '').trim();
+      if (!targetRaw || /[\r\n\0]/.test(targetRaw)) {
+        res.status(400).type('text/plain; charset=utf-8').send('Invalid redirect target');
+        return;
+      }
+      try {
+        const parsedTarget = new URL(targetRaw);
+        if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+          res.status(400).type('text/plain; charset=utf-8').send('Invalid redirect scheme');
+          return;
+        }
+        res.redirect(matched.redirectCode || 302, parsedTarget.toString());
+      } catch {
+        res.status(400).type('text/plain; charset=utf-8').send('Invalid redirect URL');
+      }
       return;
     }
 
@@ -2167,7 +2321,7 @@ function buildApp(): express.Express {
     res.setHeader('Cache-Control', 'no-store');
 
     const fail = (status: 400 | 401 | 403 | 500, message: string) => {
-      res.status(status).type('text/html; charset=utf-8').send(renderAdminSsoCallbackHtml(false, message));
+      sendAdminSsoCallbackHtml(res, status, false, message);
     };
 
     if (
@@ -2260,7 +2414,7 @@ function buildApp(): express.Express {
       const ttlHours = resolveSessionTtlHours(pending.rememberMe);
       const token = signSessionToken(adminUser, ttlHours, 'sso');
       setAdminSessionCookie(req, res, token, ttlHours * 3600);
-      res.status(200).type('text/html; charset=utf-8').send(renderAdminSsoCallbackHtml(true));
+      sendAdminSsoCallbackHtml(res, 200, true);
     } catch (err) {
       fail(
         400,
@@ -2474,7 +2628,9 @@ function buildApp(): express.Express {
     if (hasEnvAdmin()) {
       const envAdmin = getEnvAdminUser();
       const envPassword = process.env.FERROPROXY_ADMIN_PASSWORD || '';
-      if (cleanEmail === envAdmin.email && timingSafeStringEqual(cleanPassword, envPassword)) {
+      const emailMatches = timingSafeStringEqual(cleanEmail, envAdmin.email);
+      const passwordMatches = timingSafeStringEqual(cleanPassword, envPassword);
+      if (emailMatches && passwordMatches) {
         respondLoginSuccess(envAdmin, 'Angemeldet (Env-Admin)');
         return;
       }
@@ -2486,7 +2642,8 @@ function buildApp(): express.Express {
     const user =
       primaryAdmin && primaryAdmin.email.toLowerCase() === cleanEmail ? primaryAdmin : undefined;
     const pwdRec = user ? passwordStore.get(user.id) : undefined;
-    if (!user || !pwdRec || !verifyPasswordScrypt(cleanPassword, pwdRec)) {
+    const passwordValid = verifyPasswordScrypt(cleanPassword, pwdRec || DUMMY_PASSWORD_RECORD);
+    if (!user || !pwdRec || !passwordValid) {
       res.status(401).json({ error: 'Ungültige E-Mail-Adresse oder falsches Passwort.' });
       return;
     }
@@ -5129,6 +5286,7 @@ export class ErrorOverlay {}
     app.use(
       express.static(distDir, {
         index: false,
+        dotfiles: 'deny',
         maxAge: '365d',
         immutable: true,
         setHeaders(res, filePath) {
